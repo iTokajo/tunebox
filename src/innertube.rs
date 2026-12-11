@@ -43,10 +43,12 @@ impl Item {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Section {
     pub title: String,
     pub items: Vec<Item>,
+    /// Came from a horizontal shelf (shown as a paged grid when it holds songs).
+    pub carousel: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -502,10 +504,23 @@ fn parse_list_item(r: &Value) -> Option<Item> {
 }
 
 fn parse_two_row(r: &Value) -> Option<Item> {
-    let kind = r
+    let mut kind = r
         .get("navigationEndpoint")
         .and_then(endpoint_kind)
         .or_else(|| r["title"]["runs"][0].get("navigationEndpoint").and_then(endpoint_kind))?;
+    // Albums and singles start playing on click instead of opening a list.
+    if let Kind::Browse { browse_id } = &kind
+        && browse_id.starts_with("MPRE")
+        && let Some(pl) = r["thumbnailOverlay"]["musicItemThumbnailOverlayRenderer"]["content"]
+            ["musicPlayButtonRenderer"]["playNavigationEndpoint"]["watchPlaylistEndpoint"]
+            ["playlistId"]
+            .as_str()
+    {
+        kind = Kind::Watch {
+            video_id: String::new(),
+            playlist_id: pl.to_string(),
+        };
+    }
     Some(Item {
         kind,
         title: text(&r["title"]),
@@ -571,7 +586,7 @@ fn collect_sections(v: &Value) -> Vec<Section> {
             let mut items = Vec::new();
             collect_items(&r["contents"], &mut items);
             if !items.is_empty() {
-                sections.push(Section { title, items });
+                sections.push(Section { title, items, carousel: true });
             }
             false
         }
@@ -586,7 +601,7 @@ fn collect_sections(v: &Value) -> Vec<Section> {
             collect_items(&r["contents"], &mut items);
             collect_items(&r["items"], &mut items);
             if !items.is_empty() {
-                sections.push(Section { title, items });
+                sections.push(Section { title, items, carousel: false });
             }
             false
         }

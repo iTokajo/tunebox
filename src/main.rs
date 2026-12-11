@@ -4,6 +4,7 @@ mod auth;
 mod config;
 mod eq;
 mod innertube;
+mod media;
 mod player;
 mod resolver;
 mod ring;
@@ -101,6 +102,9 @@ struct App {
     rows: RefCell<Rc<VecModel<RowData>>>,
     loading_more: std::cell::Cell<bool>,
     sidebar: RefCell<Vec<Item>>,
+    media: RefCell<Option<media::Media>>,
+    /// Title/artist/cover of the current track, for the OS Now Playing widget.
+    now_meta: RefCell<(String, String, String)>,
 }
 
 thread_local! {
@@ -223,7 +227,7 @@ impl App {
         let empty = || ItemData::default();
         // (row index, index inside the row's items, url)
         let mut thumbs: Vec<(usize, Option<usize>, String)> = Vec::new();
-        if from == 0 && !section.title.is_empty() {
+        if from == 0 && !section.title.is_empty() && !(section.carousel && !all_browse) {
             model.push(RowData {
                 kind: 0,
                 title: section.title.as_str().into(),
@@ -231,7 +235,27 @@ impl App {
                 ..Default::default()
             });
         }
-        if all_browse {
+        let grid = section.carousel && !all_browse;
+        if grid {
+            if from == 0 {
+                let row = model.row_count();
+                model.push(RowData {
+                    kind: 4,
+                    title: section.title.as_str().into(),
+                    items: ModelRc::new(VecModel::from(
+                        section.items.iter().map(item_data).collect::<Vec<_>>(),
+                    )),
+                    item: empty(),
+                    section: si as i32,
+                    ..Default::default()
+                });
+                for (ii, it) in section.items.iter().enumerate() {
+                    if !it.thumb.is_empty() {
+                        thumbs.push((row, Some(ii), it.thumb.clone()));
+                    }
+                }
+            }
+        } else if all_browse {
             if from == 0 {
                 let row = model.row_count();
                 model.push(RowData {
@@ -370,6 +394,7 @@ impl App {
                     1 => vec![Section {
                         title: String::new(),
                         items: api.search(&page.source)?,
+                        ..Default::default()
                     }],
                     0 => {
                         // Personal shelf first (if signed in), then the public music home.
@@ -378,6 +403,7 @@ impl App {
                             Ok(Some(t)) => out.push(Section {
                                 title: "Your playlists".into(),
                                 items: api.library_playlists(&t)?,
+                                ..Default::default()
                             }),
                             Ok(None) => {}
                             Err(e) => return Err(e),
@@ -392,12 +418,14 @@ impl App {
                         let mut out = vec![Section {
                             title: "Playlists".into(),
                             items: api.library_playlists(&t)?,
+                            ..Default::default()
                         }];
                         let (items, cont) = api.tv_page(&t, Some("VLLM"), None)?;
                         next = cont;
                         out.push(Section {
                             title: "Liked music".into(),
                             items,
+                            ..Default::default()
                         });
                         out
                     }
@@ -411,6 +439,7 @@ impl App {
                             vec![Section {
                                 title: String::new(),
                                 items,
+                                ..Default::default()
                             }]
                         }
                         None => api.browse(&page.source)?,
@@ -663,6 +692,8 @@ impl App {
         ui.set_duration_text(item.duration.as_str().into());
         now.playing = true;
         ui.set_now(now);
+        *self.now_meta.borrow_mut() = (item.title.clone(), item.subtitle.clone(), item.thumb.clone());
+        self.media_update(Some(0.0));
         self.update_queue_highlight();
         if !item.thumb.is_empty() {
             let ctx = self.ctx.clone();
@@ -766,6 +797,7 @@ impl App {
                 let ui = self.ui();
                 ui.set_playing(false);
                 self.state.borrow_mut().playing_requested = false;
+                self.media_update(None);
             }
         }
     }
@@ -785,6 +817,48 @@ impl App {
         Timer::single_shot(Duration::from_millis(1500), move || app.next(true));
     }
 
+    fn media_update(&self, duration: Option<f64>) {
+        let ui = self.ui();
+        if let Some(m) = self.media.borrow_mut().as_mut() {
+            if !ui.get_has_track() {
+                m.set_stopped();
+                return;
+            }
+            if let Some(d) = duration {
+                let (t, a, c) = self.now_meta.borrow().clone();
+                m.set_track(&t, &a, &c, Some(d));
+            }
+            m.set_playing(ui.get_playing(), self.player.position());
+        }
+    }
+
+    fn on_media_event(self: &Rc<Self>, ev: souvlaki::MediaControlEvent) {
+        use souvlaki::{MediaControlEvent as E, SeekDirection};
+        let playing = self.ui().get_playing();
+        match ev {
+            E::Play if !playing => self.toggle_play(),
+            E::Pause | E::Stop if playing => self.toggle_play(),
+            E::Toggle => self.toggle_play(),
+            E::Next => self.next(true),
+            E::Previous => self.prev(),
+            E::SetPosition(p) => self.seek_to(p.0.as_secs_f64()),
+            E::Seek(dir) | E::SeekBy(dir, _) => {
+                let d = if dir == SeekDirection::Forward { 10.0 } else { -10.0 };
+                self.seek_to(self.player.position() + d);
+            }
+            _ => {}
+        }
+    }
+
+    fn seek_to(&self, secs: f64) {
+        let secs = secs.max(0.0);
+        self.player.send(Command::Seek(secs));
+        self.ui().set_position(secs as f32);
+        if let Some(m) = self.media.borrow_mut().as_mut() {
+            m.set_playing(self.ui().get_playing(), secs);
+        }
+    }
+
     fn toggle_play(self: &Rc<Self>) {
         let ui = self.ui();
         if !ui.get_has_track() {
@@ -795,6 +869,7 @@ impl App {
         self.state.borrow_mut().playing_requested = playing;
         self.player
             .send(if playing { Command::Play } else { Command::Pause });
+        self.media_update(None);
         if playing {
             self.start_timer();
         }
@@ -831,6 +906,7 @@ impl App {
                 if duration > 0.0 {
                     ui.set_duration_text(fmt_time(duration).into());
                 }
+                self.media_update(Some(duration));
                 self.set_status("");
             }
             Event::Ended => self.next(false),
@@ -1202,6 +1278,8 @@ fn main() -> anyhow::Result<()> {
         rows: RefCell::new(Rc::new(VecModel::default())),
         loading_more: std::cell::Cell::new(false),
         sidebar: RefCell::new(Vec::new()),
+        media: RefCell::new(None),
+        now_meta: RefCell::new(Default::default()),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
@@ -1223,9 +1301,10 @@ fn main() -> anyhow::Result<()> {
     cb!(on_toggle_play, |a| a.toggle_play());
     cb!(on_next, |a| a.next(true));
     cb!(on_prev, |a| a.prev());
-    cb!(on_seek, |a, s| {
-        a.player.send(Command::Seek(s as f64));
-        a.ui().set_position(s);
+    cb!(on_seek, |a, s| a.seek_to(s as f64));
+    cb!(on_toggle_maximize, |a| {
+        use slint::winit_030::WinitWindowAccessor;
+        let _ = a.ui().window().with_winit_window(|w| w.set_maximized(!w.is_maximized()));
     });
     cb!(on_set_volume, |a, v| {
         a.player.set_volume(v);
@@ -1275,6 +1354,26 @@ fn main() -> anyhow::Result<()> {
     // First run: offer sign-in (the user can skip and browse anonymously).
     if app.ctx.config.lock().unwrap().accounts.is_empty() {
         app.ui().set_signin_step(4);
+    }
+
+    {
+        let w = Rc::downgrade(&app);
+        Timer::single_shot(Duration::from_millis(50), move || {
+            let Some(app) = w.upgrade() else { return };
+            #[cfg(target_os = "windows")]
+            let hwnd = {
+                use slint::winit_030::WinitWindowAccessor;
+                use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                app.ui().window().with_winit_window(|w| match w.window_handle().map(|h| h.as_raw()) {
+                    Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get() as *mut std::ffi::c_void),
+                    _ => None,
+                }).flatten()
+            };
+            #[cfg(not(target_os = "windows"))]
+            let hwnd = None;
+            let m = media::Media::new(hwnd, |ev| with_app(move |app| app.on_media_event(ev)));
+            *app.media.borrow_mut() = Some(m);
+        });
     }
 
     ui.run()?;
