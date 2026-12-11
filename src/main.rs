@@ -874,6 +874,7 @@ impl App {
         }
         self.media_update(Some(0.0));
         self.update_queue_highlight();
+        self.load_like_status();
         if !item.thumb.is_empty() {
             let ctx = self.ctx.clone();
             self.ctx.thumbs.request(item.thumb.clone(), 104, move |path| {
@@ -915,6 +916,63 @@ impl App {
         });
         self.prefetch_next();
         self.start_timer();
+    }
+
+    fn current_video_id(&self) -> Option<String> {
+        let st = self.state.borrow();
+        st.queue
+            .get(st.queue_idx)
+            .and_then(|i| i.video_id().map(str::to_string))
+    }
+
+    /// Looks up whether the current song is liked/disliked.
+    fn load_like_status(self: &Rc<Self>) {
+        self.ui().set_like_status(0);
+        let Some(id) = self.current_video_id() else { return };
+        let tgen = self.ctx.track_gen.load(Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let Ok(Some(t)) = ctx.token() else { return };
+            let Ok(status) = ctx.api.like_status(&t, &id) else { return };
+            with_app(move |app| {
+                if app.ctx.track_gen.load(Ordering::Relaxed) == tgen {
+                    app.ui().set_like_status(match status.as_str() {
+                        "LIKE" => 1,
+                        "DISLIKE" => -1,
+                        _ => 0,
+                    });
+                }
+            });
+        });
+    }
+
+    /// Thumbs up/down. Pressing the active one removes the rating; a dislike
+    /// skips the song, like YouTube Music.
+    fn rate(self: &Rc<Self>, up: bool) {
+        let Some(id) = self.current_video_id() else { return };
+        let ui = self.ui();
+        let current = ui.get_like_status();
+        let (new_ui, status) = match (up, current) {
+            (true, 1) | (false, -1) => (0, "INDIFFERENT"),
+            (true, _) => (1, "LIKE"),
+            (false, _) => (-1, "DISLIKE"),
+        };
+        ui.set_like_status(new_ui);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = ctx
+                .token()
+                .and_then(|t| ctx.api.set_like(&t.ok_or_else(|| anyhow::anyhow!("signed out"))?, &id, status));
+            if let Err(e) = res {
+                with_app(move |app| {
+                    app.set_status(&format!("Couldn't save rating: {e:#}"));
+                    app.ui().set_like_status(current);
+                });
+            }
+        });
+        if new_ui == -1 {
+            self.next(true);
+        }
     }
 
     fn update_queue_highlight(&self) {
@@ -1540,6 +1598,8 @@ fn main() -> anyhow::Result<()> {
     cb!(on_search, |a, q| a.search(q.to_string()));
     cb!(on_activate, |a, s, i| a.activate(s as usize, i as usize));
     cb!(on_toggle_play, |a| a.toggle_play());
+    cb!(on_like, |a| a.rate(true));
+    cb!(on_dislike, |a| a.rate(false));
     cb!(on_next, |a| a.next(true));
     cb!(on_prev, |a| a.prev());
     cb!(on_seek, |a, s| a.seek_to(s as f64));

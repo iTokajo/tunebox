@@ -236,6 +236,30 @@ impl Client {
         Ok(out)
     }
 
+    /// "LIKE", "DISLIKE" or "INDIFFERENT" for a song.
+    pub fn like_status(&self, token: &str, video_id: &str) -> Result<String> {
+        let v = self.post(Api::Tv, "next", Some(token), json!({ "videoId": video_id }))?;
+        let mut status = None;
+        walk(&v, &mut |k, r| {
+            if status.is_none() && k == "likeStatus" {
+                status = r.as_str().map(str::to_string);
+            }
+            status.is_none()
+        });
+        Ok(status.unwrap_or_else(|| "INDIFFERENT".into()))
+    }
+
+    /// Sets a song's rating: "LIKE", "DISLIKE" or "INDIFFERENT" (remove).
+    pub fn set_like(&self, token: &str, video_id: &str, status: &str) -> Result<()> {
+        let endpoint = match status {
+            "LIKE" => "like/like",
+            "DISLIKE" => "like/dislike",
+            _ => "like/removelike",
+        };
+        self.post(Api::Tv, endpoint, Some(token), json!({ "target": { "videoId": video_id } }))?;
+        Ok(())
+    }
+
     /// The signed-in user's playlists (first card: Liked music).
     pub fn library_playlists(&self, token: &str) -> Result<Vec<Item>> {
         let v = self.post(Api::Tv, "browse", Some(token), json!({ "browseId": "FElibrary" }))?;
