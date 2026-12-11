@@ -10,6 +10,7 @@ mod resolver;
 mod ring;
 mod sha256;
 mod stream;
+mod taste;
 mod thumbs;
 mod unzip;
 mod ytdlp;
@@ -39,6 +40,7 @@ pub struct Ctx {
     /// Bumped on every track change.
     track_gen: AtomicU64,
     signin_cancel: Mutex<Arc<AtomicBool>>,
+    taste: Mutex<Option<(std::time::Instant, Arc<taste::Taste>)>>,
     thumbs: thumbs::Loader,
 }
 
@@ -132,79 +134,25 @@ fn with_app(f: impl FnOnce(&Rc<App>) + Send + 'static) {
 /// New releases, your playlists, then the public music home.
 fn home_sections(ctx: &Ctx, home_id: &str) -> anyhow::Result<Vec<Section>> {
     let token = ctx.token()?;
-    // Listen again: songs played most often lately (recency-weighted).
-    let mut ranked = ctx.config.lock().unwrap().history.clone();
-    let now = auth::now();
-    ranked.sort_by(|a, b| b.score(now).total_cmp(&a.score(now)));
-    let last_played = ranked
-        .iter()
-        .max_by_key(|h| h.plays.last().copied().unwrap_or(0))
-        .map(|h| h.video_id.clone());
-    let history: Vec<Item> = ranked
-        .iter()
-        .map(|h| Item {
-            kind: Kind::Song {
-                video_id: h.video_id.clone(),
-            },
-            title: h.title.clone(),
-            subtitle: h.subtitle.clone(),
-            duration: h.duration.clone(),
-            thumb: h.thumb.clone(),
-        })
-        .collect();
+    let history = ctx.config.lock().unwrap().history.clone();
     let api = &ctx.api;
     let log = |what: &str, e: anyhow::Error| {
         eprintln!("home: {what} failed: {e:#}");
     };
     let (quick, tv, explore, playlists, public) = std::thread::scope(|sc| {
         let t = token.as_deref();
-        // Quick picks: blend radios of several songs you play most (and a
-        // couple of liked ones), then rank tracks that several of those
-        // radios agree on, and artists you already listen to, first.
-        let seeds: Vec<String> = history
-            .iter()
-            .take(3)
-            .filter_map(|i| i.video_id().map(str::to_string))
-            .chain(last_played)
-            .collect();
-        let my_artists: std::collections::HashSet<String> = history
-            .iter()
-            .take(30)
-            .filter_map(|i| i.subtitle.split(" • ").next().map(|a| a.to_lowercase()))
-            .collect();
-        let quick = sc.spawn(move || -> anyhow::Result<Vec<Item>> {
-            let mut seeds = seeds;
-            if let Some(t) = t {
-                if let Ok((liked, _)) = api.tv_page(t, Some("VLLM"), None) {
-                    seeds.extend(liked.iter().take(2).filter_map(|i| i.video_id().map(str::to_string)));
-                }
+        let history = &history;
+        let quick = sc.spawn(move || {
+            // The taste profile is fairly expensive; reuse it for 20 minutes.
+            let mut cache = ctx.taste.lock().unwrap();
+            if let Some((at, taste)) = cache.as_ref()
+                && at.elapsed() < Duration::from_secs(20 * 60)
+            {
+                return Ok::<_, anyhow::Error>(taste.clone());
             }
-            let mut uniq = std::collections::HashSet::new();
-            seeds.retain(|s| uniq.insert(s.clone()));
-            seeds.truncate(5);
-            if seeds.is_empty() {
-                return Ok(vec![]);
-            }
-            let radios: Vec<Vec<Item>> = std::thread::scope(|sc2| {
-                let hs: Vec<_> = seeds.iter().map(|sd| sc2.spawn(move || api.radio(sd, None))).collect();
-                hs.into_iter().filter_map(|h| h.join().ok()?.ok()).collect()
-            });
-            let mut score: std::collections::HashMap<String, (f64, usize, Item)> = Default::default();
-            for (ri, radio) in radios.iter().enumerate() {
-                for (pos, it) in radio.iter().enumerate().skip(1) {
-                    let Some(id) = it.video_id() else { continue };
-                    let artist = it.subtitle.split(" • ").next().unwrap_or_default().to_lowercase();
-                    let mut sc = 1.0 / (1.0 + pos as f64 / 10.0);
-                    if my_artists.contains(&artist) {
-                        sc += 0.5;
-                    }
-                    let e = score.entry(id.to_string()).or_insert((0.0, ri, it.clone()));
-                    e.0 += sc;
-                }
-            }
-            let mut ranked: Vec<(f64, usize, Item)> = score.into_values().collect();
-            ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            Ok(ranked.into_iter().map(|r| r.2).take(20).collect())
+            let taste = Arc::new(taste::build(api, t, history, auth::now()));
+            *cache = Some((std::time::Instant::now(), taste.clone()));
+            Ok(taste)
         });
         let tv = sc.spawn(move || match t {
             Some(t) => api.tv_music_shelves(t),
@@ -226,21 +174,24 @@ fn home_sections(ctx: &Ctx, home_id: &str) -> anyhow::Result<Vec<Section>> {
     });
 
     let mut out = Vec::new();
-    if !history.is_empty() {
-        out.push(Section {
-            title: "Listen again".into(),
-            items: history.into_iter().take(20).collect(),
-            carousel: true,
-        });
-    }
     match quick {
-        Ok(items) if !items.is_empty() => out.push(Section {
-            title: "Quick picks".into(),
-            items,
-            carousel: true,
-        }),
-        Ok(_) => {}
-        Err(e) => log("quick picks", e),
+        Ok(taste) => {
+            if !taste.listen_again.is_empty() {
+                out.push(Section {
+                    title: "Listen again".into(),
+                    items: taste.listen_again.clone(),
+                    carousel: true,
+                });
+            }
+            if !taste.quick_picks.is_empty() {
+                out.push(Section {
+                    title: "Quick picks".into(),
+                    items: taste.quick_picks.clone(),
+                    carousel: true,
+                });
+            }
+        }
+        Err(e) => log("taste", e),
     }
     match tv {
         Ok(mut shelves) => {
@@ -741,6 +692,79 @@ impl App {
                     true,
                 );
             }
+        }
+    }
+
+    /// Opens the artist page for a song (looked up by name if the item
+    /// carries no link).
+    fn open_artist_of(self: &Rc<Self>, item: Item) {
+        let name = item
+            .subtitle
+            .split(" • ")
+            .next()
+            .unwrap_or_default()
+            .split([',', '&'])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !item.artist_id.is_empty() {
+            self.show_artist(item.artist_id, name);
+            return;
+        }
+        if name.is_empty() {
+            return;
+        }
+        self.ui().set_loading(true);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = ctx.api.find_artist(&name);
+            with_app(move |app| {
+                app.ui().set_loading(false);
+                match res {
+                    Ok(Some(id)) => app.show_artist(id, name),
+                    Ok(None) => app.set_status(&format!("Couldn't find the artist \"{name}\".")),
+                    Err(e) => app.set_status(&format!("{e:#}")),
+                }
+            });
+        });
+    }
+
+    fn show_artist(self: &Rc<Self>, id: String, name: String) {
+        self.ui().set_sidebar_selected(-1);
+        self.show_page(
+            Page {
+                page: 3,
+                title: name,
+                source: id,
+                sections: vec![],
+                continuation: None,
+            },
+            true,
+        );
+    }
+
+    fn open_artist(self: &Rc<Self>, si: usize, ii: usize) {
+        let item = {
+            let st = self.state.borrow();
+            st.stack
+                .last()
+                .and_then(|p| p.sections.get(si))
+                .and_then(|s| s.items.get(ii))
+                .cloned()
+        };
+        if let Some(item) = item {
+            self.open_artist_of(item);
+        }
+    }
+
+    fn open_now_artist(self: &Rc<Self>) {
+        let item = {
+            let st = self.state.borrow();
+            st.queue.get(st.queue_idx).cloned()
+        };
+        if let Some(item) = item {
+            self.open_artist_of(item);
         }
     }
 
@@ -1573,6 +1597,7 @@ fn main() -> anyhow::Result<()> {
         page_gen: AtomicU64::new(0),
         track_gen: AtomicU64::new(0),
         signin_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+        taste: Mutex::new(None),
     });
 
     let _ = ctx_cell.set(Arc::downgrade(&ctx));
@@ -1665,6 +1690,8 @@ fn main() -> anyhow::Result<()> {
     cb!(on_remove_account, |a, i| a.remove_account(i as usize));
     cb!(on_save_client, |a| a.save_client());
     cb!(on_load_more, |a| a.load_more());
+    cb!(on_open_artist, |a, s, i| a.open_artist(s as usize, i as usize));
+    cb!(on_open_now_artist, |a| a.open_now_artist());
     cb!(on_open_sidebar_playlist, |a, i| a.open_sidebar_playlist(i as usize));
     cb!(on_drag_window, |a| {
         use slint::winit_030::WinitWindowAccessor;

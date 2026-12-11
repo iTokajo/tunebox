@@ -15,6 +15,8 @@ const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 /// Search filter: songs only.
 const SONGS_FILTER: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
+/// Search filter: artists only.
+const ARTISTS_FILTER: &str = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -32,6 +34,8 @@ pub struct Item {
     pub subtitle: String,
     pub duration: String,
     pub thumb: String,
+    /// Artist page (browse id, "UC…") when known.
+    pub artist_id: String,
 }
 
 impl Item {
@@ -176,6 +180,22 @@ impl Client {
         Ok(out)
     }
 
+    /// Finds an artist's page by name (for items that carry no link).
+    pub fn find_artist(&self, name: &str) -> Result<Option<String>> {
+        let v = self.post(
+            Api::Music,
+            "search",
+            None,
+            json!({ "query": name, "params": ARTISTS_FILTER }),
+        )?;
+        let mut items = Vec::new();
+        collect_items(&v, &mut items);
+        Ok(items.into_iter().find_map(|i| match i.kind {
+            Kind::Browse { browse_id } if browse_id.starts_with("UC") => Some(browse_id),
+            _ => None,
+        }))
+    }
+
     /// Public YouTube Music pages: home, albums, artists, public playlists.
     pub fn browse(&self, browse_id: &str) -> Result<Vec<Section>> {
         let mut body = json!({});
@@ -273,6 +293,7 @@ impl Client {
             subtitle: "Auto playlist".into(),
             duration: String::new(),
             thumb: String::new(),
+            artist_id: String::new(),
         }];
         let mut seen = std::collections::HashSet::new();
         for it in tiles {
@@ -409,6 +430,7 @@ fn parse_tile(r: &Value) -> Option<Item> {
         subtitle,
         duration,
         thumb: best_thumb(&header["thumbnail"]["thumbnails"], 120),
+        artist_id: String::new(),
     })
 }
 
@@ -440,6 +462,25 @@ fn walk(v: &Value, f: &mut dyn FnMut(&str, &Value) -> bool) {
         }
         _ => {}
     }
+}
+
+/// Browse id of the first artist linked in a `{runs:[...]}` text.
+fn artist_of(v: &Value) -> String {
+    v["runs"]
+        .as_array()
+        .and_then(|runs| {
+            runs.iter().find_map(|r| {
+                let b = &r["navigationEndpoint"]["browseEndpoint"];
+                let id = b["browseId"].as_str()?;
+                let page = b["browseEndpointContextSupportedConfigs"]["browseEndpointContextMusicConfig"]
+                    ["pageType"]
+                    .as_str()
+                    .unwrap_or_default();
+                (page == "MUSIC_PAGE_TYPE_ARTIST" || (page.is_empty() && id.starts_with("UC")))
+                    .then(|| id.to_string())
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// Concatenated text of a `{runs:[{text}]}` or `{simpleText}` node.
@@ -558,6 +599,12 @@ fn parse_list_item(r: &Value) -> Option<Item> {
         subtitle,
         duration: text(duration),
         thumb: best_thumb(thumbs_of(r), 120),
+        artist_id: cols
+            .iter()
+            .skip(1)
+            .map(|c| artist_of(&c["musicResponsiveListItemFlexColumnRenderer"]["text"]))
+            .find(|a| !a.is_empty())
+            .unwrap_or_default(),
     })
 }
 
@@ -585,6 +632,7 @@ fn parse_two_row(r: &Value) -> Option<Item> {
         subtitle: text(&r["subtitle"]),
         duration: String::new(),
         thumb: best_thumb(thumbs_of(r), 226),
+        artist_id: artist_of(&r["subtitle"]),
     })
 }
 
@@ -607,6 +655,7 @@ fn parse_panel_video(r: &Value) -> Option<Item> {
         subtitle,
         duration: text(&r["lengthText"]),
         thumb: best_thumb(thumbs_of(r), 120),
+        artist_id: artist_of(&r["longBylineText"]),
     })
 }
 
@@ -628,6 +677,7 @@ fn collect_items(v: &Value, out: &mut Vec<Item>) {
                     subtitle: String::new(),
                     duration: String::new(),
                     thumb: String::new(),
+                    artist_id: String::new(),
                 });
             }
             false
