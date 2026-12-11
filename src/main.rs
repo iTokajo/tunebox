@@ -292,7 +292,15 @@ impl App {
                         }
                         app.render_sections(&sections);
                     }
-                    Err(e) => app.set_status(&format!("{e:#}")),
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        app.set_status(&msg);
+                        if msg.contains("sign in again") {
+                            // Refresh token expired or revoked: ask to sign in.
+                            app.add_account();
+                            app.ui().set_signin_error(msg.into());
+                        }
+                    }
                 }
             });
         });
