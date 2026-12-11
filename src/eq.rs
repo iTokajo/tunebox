@@ -61,9 +61,6 @@ impl EqParams {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    pub fn gains(&self) -> [f32; 10] {
-        std::array::from_fn(|i| self.gain(i))
-    }
 }
 
 #[derive(Clone, Copy, Default)]

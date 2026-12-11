@@ -56,14 +56,6 @@ impl HttpStream {
         self.shared.0.lock().unwrap().total
     }
 
-    /// Fraction downloaded, for a buffering indicator.
-    pub fn progress(&self) -> f32 {
-        let g = self.shared.0.lock().unwrap();
-        match g.total {
-            Some(t) if t > 0 => g.data.len() as f32 / t as f32,
-            _ => 0.0,
-        }
-    }
 }
 
 impl Drop for HttpStream {

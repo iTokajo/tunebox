@@ -1,32 +1,1028 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod auth;
+mod config;
 mod eq;
+mod innertube;
 mod player;
 mod resolver;
 mod ring;
 mod stream;
+mod thumbs;
+
+use auth::Account;
+use config::Config;
+use innertube::{Client, Item, Kind, Section};
+use player::{Command, Event, Player};
+use resolver::Resolver;
+use slint::{ComponentHandle, Image, Model, ModelRc, Timer, TimerMode, VecModel};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+slint::include_modules!();
+
+/// Thread-safe context shared with background jobs.
+pub struct Ctx {
+    agent: ureq::Agent,
+    api: Client,
+    resolver: Resolver,
+    config: Mutex<Config>,
+    /// Bumped on every page change so stale results/thumbnails are dropped.
+    page_gen: AtomicU64,
+    /// Bumped on every track change.
+    track_gen: AtomicU64,
+    signin_cancel: Mutex<Arc<AtomicBool>>,
+    thumbs: thumbs::Loader,
+}
+
+impl Ctx {
+    /// Access token for the active account, refreshing it when needed.
+    fn token(&self) -> anyhow::Result<Option<String>> {
+        let (client, mut acc) = {
+            let c = self.config.lock().unwrap();
+            match c.active() {
+                Some(a) => (c.client.clone(), a.clone()),
+                None => return Ok(None),
+            }
+        };
+        if auth::ensure_token(&self.agent, &client, &mut acc)? {
+            let mut c = self.config.lock().unwrap();
+            if let Some(slot) = c
+                .accounts
+                .iter_mut()
+                .find(|a| a.refresh_token == acc.refresh_token)
+            {
+                *slot = acc.clone();
+            }
+            c.save();
+        }
+        Ok(Some(acc.access_token))
+    }
+}
+
+#[derive(Clone)]
+struct Page {
+    page: i32,
+    title: String,
+    /// What to load: a browse id, or a search query when page == 1.
+    source: String,
+    sections: Vec<Section>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Repeat {
+    Off,
+    All,
+    One,
+}
+
+struct State {
+    stack: Vec<Page>,
+    queue: Vec<Item>,
+    queue_idx: usize,
+    shuffle: bool,
+    repeat: Repeat,
+    duration: f64,
+    retried: bool,
+    playing_requested: bool,
+}
+
+struct App {
+    ui: slint::Weak<AppWindow>,
+    ctx: Arc<Ctx>,
+    player: Player,
+    state: RefCell<State>,
+    timer: Timer,
+}
+
+thread_local! {
+    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the app on the UI thread.
+fn with_app(f: impl FnOnce(&Rc<App>) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = APP.with(|a| a.borrow().clone()) {
+            f(&app);
+        }
+    });
+}
+
+fn fmt_time(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+fn item_data(it: &Item) -> ItemData {
+    ItemData {
+        title: it.title.as_str().into(),
+        subtitle: it.subtitle.as_str().into(),
+        duration: it.duration.as_str().into(),
+        thumb: Image::default(),
+        kind: match it.kind {
+            Kind::Song { .. } => 0,
+            Kind::Browse { .. } => 1,
+            Kind::Watch { .. } => 2,
+        },
+        playing: false,
+    }
+}
+
+fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = r {
+        eprintln!("could not open browser: {e}");
+    }
+}
+
+fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    #[cfg(target_os = "macos")]
+    let cmds: &[&[&str]] = &[&["pbcopy"]];
+    #[cfg(target_os = "windows")]
+    let cmds: &[&[&str]] = &[&["clip"]];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let cmds: &[&[&str]] = &[&["wl-copy"], &["xclip", "-selection", "clipboard"], &["xsel", "-b", "-i"]];
+    for cmd in cmds {
+        if let Ok(mut child) = std::process::Command::new(cmd[0])
+            .args(&cmd[1..])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+            return;
+        }
+    }
+}
+
+impl App {
+    fn ui(&self) -> AppWindow {
+        self.ui.upgrade().expect("window alive")
+    }
+
+    // ------------------------------------------------------------ pages
+
+    fn show_page(self: &Rc<Self>, page: Page, push: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            if push {
+                st.stack.push(page.clone());
+            } else {
+                st.stack.clear();
+                st.stack.push(page.clone());
+            }
+        }
+        let ui = self.ui();
+        ui.set_page(page.page);
+        ui.set_page_title(page.title.as_str().into());
+        ui.set_can_go_back(self.state.borrow().stack.len() > 1);
+        self.render_sections(&page.sections);
+        if page.sections.is_empty() {
+            self.load_page();
+        }
+    }
+
+    fn render_sections(&self, sections: &[Section]) {
+        let ui = self.ui();
+        let tgen = self.ctx.page_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let model: Vec<SectionData> = sections
+            .iter()
+            .map(|s| {
+                let cards = s.items.iter().any(|i| !matches!(i.kind, Kind::Song { .. }));
+                SectionData {
+                    title: s.title.as_str().into(),
+                    cards,
+                    items: ModelRc::new(VecModel::from(
+                        s.items.iter().map(item_data).collect::<Vec<_>>(),
+                    )),
+                }
+            })
+            .collect();
+        ui.set_sections(ModelRc::new(VecModel::from(model)));
+        // Request thumbnails; they patch the model when ready.
+        for (si, s) in sections.iter().enumerate() {
+            for (ii, it) in s.items.iter().enumerate() {
+                if it.thumb.is_empty() {
+                    continue;
+                }
+                let ctx = self.ctx.clone();
+                self.ctx.thumbs.request(it.thumb.clone(), move |path| {
+                    with_app(move |app| {
+                        if ctx.page_gen.load(Ordering::Relaxed) != tgen {
+                            return;
+                        }
+                        let Ok(img) = Image::load_from_path(&path) else { return };
+                        let ui = app.ui();
+                        let secs = ui.get_sections();
+                        if let Some(sec) = secs.row_data(si)
+                            && let Some(mut row) = sec.items.row_data(ii)
+                        {
+                            row.thumb = img;
+                            sec.items.set_row_data(ii, row);
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    fn set_status(&self, s: &str) {
+        self.ui().set_status_text(s.into());
+    }
+
+    /// Loads the content of the top page in the background.
+    fn load_page(self: &Rc<Self>) {
+        let Some(page) = self.state.borrow().stack.last().cloned() else { return };
+        if page.page == 1 && page.source.is_empty() {
+            self.set_status("");
+            return;
+        }
+        let depth = self.state.borrow().stack.len();
+        self.ui().set_loading(true);
+        self.set_status("");
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<Vec<Section>> {
+                let token = ctx.token()?;
+                let t = token.as_deref();
+                Ok(match page.page {
+                    1 => vec![Section {
+                        title: String::new(),
+                        items: ctx.api.search(t, &page.source)?,
+                    }],
+                    2 if t.is_none() => anyhow::bail!("Sign in to see your library."),
+                    _ => ctx.api.browse(t, &page.source)?,
+                })
+            })();
+            with_app(move |app| {
+                app.ui().set_loading(false);
+                // Ignore if the user navigated away meanwhile.
+                {
+                    let st = app.state.borrow();
+                    if st.stack.len() != depth
+                        || st.stack.last().map(|p| &p.source) != Some(&page.source)
+                    {
+                        return;
+                    }
+                }
+                match result {
+                    Ok(sections) => {
+                        if sections.is_empty() {
+                            app.set_status("Nothing here.");
+                        }
+                        if let Some(top) = app.state.borrow_mut().stack.last_mut() {
+                            top.sections = sections.clone();
+                        }
+                        app.render_sections(&sections);
+                    }
+                    Err(e) => app.set_status(&format!("{e:#}")),
+                }
+            });
+        });
+    }
+
+    fn navigate(self: &Rc<Self>, page: i32) {
+        let (title, source) = match page {
+            0 => ("Home", "FEmusic_home"),
+            1 => ("Search", ""),
+            _ => ("Library", "FEmusic_library_landing"),
+        };
+        let mut p = Page {
+            page,
+            title: title.into(),
+            source: source.into(),
+            sections: vec![],
+        };
+        if page == 1 {
+            // Keep the last search when returning to the Search tab.
+            let q = self.ui().get_search_text().to_string();
+            p.source = q;
+        }
+        self.show_page(p, false);
+    }
+
+    fn go_back(self: &Rc<Self>) {
+        let prev = {
+            let mut st = self.state.borrow_mut();
+            if st.stack.len() <= 1 {
+                return;
+            }
+            st.stack.pop();
+            st.stack.pop()
+        };
+        if let Some(p) = prev {
+            self.show_page(p, true);
+        }
+    }
+
+    fn search(self: &Rc<Self>, q: String) {
+        let q = q.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.show_page(
+            Page {
+                page: 1,
+                title: "Search".into(),
+                source: q,
+                sections: vec![],
+            },
+            false,
+        );
+    }
+
+    fn activate(self: &Rc<Self>, si: usize, ii: usize) {
+        let (page_kind, section) = {
+            let st = self.state.borrow();
+            let Some(top) = st.stack.last() else { return };
+            let Some(s) = top.sections.get(si) else { return };
+            (top.page, s.clone())
+        };
+        let Some(item) = section.items.get(ii).cloned() else { return };
+        match &item.kind {
+            Kind::Song { video_id } => {
+                if page_kind == 3 {
+                    // Playlist/album page: queue the whole list from here.
+                    let songs: Vec<Item> = section
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.kind, Kind::Song { .. }))
+                        .cloned()
+                        .collect();
+                    let start = songs
+                        .iter()
+                        .position(|s| s.video_id() == Some(video_id))
+                        .unwrap_or(0);
+                    self.set_queue(songs, start);
+                } else {
+                    // Search/home: play the song, then fill the queue with its radio.
+                    self.set_queue(vec![item.clone()], 0);
+                    self.load_radio(video_id.clone(), None, true);
+                }
+            }
+            Kind::Watch { video_id, playlist_id } => {
+                self.set_queue(vec![], 0);
+                self.load_radio(video_id.clone(), Some(playlist_id.clone()), false);
+            }
+            Kind::Browse { browse_id } => {
+                self.show_page(
+                    Page {
+                        page: 3,
+                        title: item.title.clone(),
+                        source: browse_id.clone(),
+                        sections: vec![],
+                    },
+                    true,
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ queue & playback
+
+    fn load_radio(self: &Rc<Self>, video_id: String, playlist: Option<String>, append: bool) {
+        let ctx = self.ctx.clone();
+        let tgen = self.ctx.track_gen.load(Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let res = ctx
+                .token()
+                .and_then(|t| ctx.api.radio(t.as_deref(), &video_id, playlist.as_deref()));
+            with_app(move |app| match res {
+                Ok(items) => {
+                    if append {
+                        if app.ctx.track_gen.load(Ordering::Relaxed) != tgen + 1 {
+                            return; // user already picked something else
+                        }
+                        let mut st = app.state.borrow_mut();
+                        let first = st.queue.first().and_then(|i| i.video_id().map(str::to_string));
+                        st.queue.extend(
+                            items
+                                .into_iter()
+                                .filter(|i| i.video_id().map(str::to_string) != first),
+                        );
+                        drop(st);
+                        app.render_queue();
+                        app.prefetch_next();
+                    } else if !items.is_empty() {
+                        app.set_queue(items, 0);
+                    } else {
+                        app.set_status("This mix is empty.");
+                    }
+                }
+                Err(e) => app.set_status(&format!("Couldn't load the queue: {e:#}")),
+            });
+        });
+    }
+
+    fn set_queue(self: &Rc<Self>, items: Vec<Item>, start: usize) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.queue = items;
+            st.queue_idx = start;
+        }
+        self.render_queue();
+        if !self.state.borrow().queue.is_empty() {
+            self.play_index(start);
+        }
+    }
+
+    fn render_queue(&self) {
+        let st = self.state.borrow();
+        let ui = self.ui();
+        let model: Vec<ItemData> = st
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let mut d = item_data(it);
+                d.playing = i == st.queue_idx;
+                d
+            })
+            .collect();
+        let vm = Rc::new(VecModel::from(model));
+        ui.set_queue(ModelRc::from(vm.clone()));
+        // Queue thumbnails are small and loaded lazily too.
+        for (i, it) in st.queue.iter().enumerate().take(100) {
+            if it.thumb.is_empty() {
+                continue;
+            }
+            let weak = Rc::downgrade(&vm);
+            let _ = weak; // VecModel is !Send; re-find it via the UI instead.
+            self.ctx.thumbs.request(it.thumb.clone(), move |path| {
+                with_app(move |app| {
+                    let Ok(img) = Image::load_from_path(&path) else { return };
+                    let q = app.ui().get_queue();
+                    if let Some(mut row) = q.row_data(i) {
+                        row.thumb = img;
+                        q.set_row_data(i, row);
+                    }
+                });
+            });
+        }
+    }
+
+    fn play_index(self: &Rc<Self>, idx: usize) {
+        let item = {
+            let mut st = self.state.borrow_mut();
+            if idx >= st.queue.len() {
+                return;
+            }
+            st.queue_idx = idx;
+            st.retried = false;
+            st.duration = 0.0;
+            st.playing_requested = true;
+            st.queue[idx].clone()
+        };
+        let Some(video_id) = item.video_id().map(str::to_string) else { return };
+        let tgen = self.ctx.track_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let ui = self.ui();
+        let mut now = item_data(&item);
+        // Bigger art for the player bar.
+        ui.set_has_track(true);
+        ui.set_buffering(true);
+        ui.set_playing(true);
+        ui.set_position(0.0);
+        ui.set_duration(0.0);
+        ui.set_position_text("0:00".into());
+        ui.set_duration_text(item.duration.as_str().into());
+        now.playing = true;
+        ui.set_now(now);
+        self.update_queue_highlight();
+        if !item.thumb.is_empty() {
+            let ctx = self.ctx.clone();
+            self.ctx.thumbs.request(item.thumb.clone(), move |path| {
+                with_app(move |app| {
+                    if ctx.track_gen.load(Ordering::Relaxed) != tgen {
+                        return;
+                    }
+                    if let Ok(img) = Image::load_from_path(&path) {
+                        let ui = app.ui();
+                        let mut n = ui.get_now();
+                        n.thumb = img;
+                        ui.set_now(n);
+                    }
+                });
+            });
+        }
+        self.player.send(Command::Stop);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = ctx.resolver.resolve(&video_id);
+            with_app(move |app| {
+                if app.ctx.track_gen.load(Ordering::Relaxed) != tgen {
+                    return;
+                }
+                match res {
+                    Ok(url) => {
+                        let paused = !app.state.borrow().playing_requested;
+                        app.player.send(Command::Load { url, start_paused: paused });
+                    }
+                    Err(e) => {
+                        app.ui().set_buffering(false);
+                        app.set_status(&format!("Can't play \"{}\": {e:#}", item.title));
+                        app.skip_after_error();
+                    }
+                }
+            });
+        });
+        self.prefetch_next();
+        self.start_timer();
+    }
+
+    fn update_queue_highlight(&self) {
+        let ui = self.ui();
+        let q = ui.get_queue();
+        let cur = self.state.borrow().queue_idx;
+        for i in 0..q.row_count() {
+            if let Some(mut r) = q.row_data(i)
+                && r.playing != (i == cur)
+            {
+                r.playing = i == cur;
+                q.set_row_data(i, r);
+            }
+        }
+    }
+
+    fn next_index(&self, user: bool) -> Option<usize> {
+        let st = self.state.borrow();
+        let n = st.queue.len();
+        if n == 0 {
+            return None;
+        }
+        if st.repeat == Repeat::One && !user {
+            return Some(st.queue_idx);
+        }
+        if st.shuffle && n > 1 {
+            // Cheap pseudo-random pick that avoids the current track.
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(1);
+            let mut j = seed % n;
+            if j == st.queue_idx {
+                j = (j + 1) % n;
+            }
+            return Some(j);
+        }
+        if st.queue_idx + 1 < n {
+            Some(st.queue_idx + 1)
+        } else if st.repeat == Repeat::All {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn prefetch_next(&self) {
+        let st = self.state.borrow();
+        if st.shuffle {
+            return;
+        }
+        if let Some(id) = st.queue.get(st.queue_idx + 1).and_then(|i| i.video_id()) {
+            self.ctx.resolver.prefetch(id);
+        }
+    }
+
+    fn next(self: &Rc<Self>, user: bool) {
+        match self.next_index(user) {
+            Some(i) => self.play_index(i),
+            None => {
+                let ui = self.ui();
+                ui.set_playing(false);
+                self.state.borrow_mut().playing_requested = false;
+            }
+        }
+    }
+
+    fn prev(self: &Rc<Self>) {
+        if self.player.position() > 3.0 {
+            self.player.send(Command::Seek(0.0));
+            return;
+        }
+        let idx = self.state.borrow().queue_idx;
+        self.play_index(idx.saturating_sub(1));
+    }
+
+    fn skip_after_error(self: &Rc<Self>) {
+        // Avoid tight loops through a queue of unplayable tracks.
+        let app = self.clone();
+        Timer::single_shot(Duration::from_millis(1500), move || app.next(true));
+    }
+
+    fn toggle_play(self: &Rc<Self>) {
+        let ui = self.ui();
+        if !ui.get_has_track() {
+            return;
+        }
+        let playing = !ui.get_playing();
+        ui.set_playing(playing);
+        self.state.borrow_mut().playing_requested = playing;
+        self.player
+            .send(if playing { Command::Play } else { Command::Pause });
+        if playing {
+            self.start_timer();
+        }
+    }
+
+    fn start_timer(self: &Rc<Self>) {
+        if self.timer.running() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.timer
+            .start(TimerMode::Repeated, Duration::from_millis(250), move || {
+                let Some(app) = weak.upgrade() else { return };
+                let ui = app.ui();
+                if app.player.is_paused() {
+                    if !ui.get_playing() && !ui.get_buffering() {
+                        app.timer.stop(); // idle: no wakeups at all
+                    }
+                    return;
+                }
+                let pos = app.player.position();
+                ui.set_position(pos as f32);
+                ui.set_position_text(fmt_time(pos).into());
+            });
+    }
+
+    fn on_player_event(self: &Rc<Self>, ev: Event) {
+        let ui = self.ui();
+        match ev {
+            Event::Started { duration } => {
+                ui.set_buffering(false);
+                self.state.borrow_mut().duration = duration;
+                ui.set_duration(duration as f32);
+                if duration > 0.0 {
+                    ui.set_duration_text(fmt_time(duration).into());
+                }
+                self.set_status("");
+            }
+            Event::Ended => self.next(false),
+            Event::Error(e) => {
+                ui.set_buffering(false);
+                // Expired/forbidden stream links: resolve again once.
+                let retry = {
+                    let mut st = self.state.borrow_mut();
+                    let r = !st.retried;
+                    st.retried = true;
+                    r
+                };
+                let id = {
+                    let st = self.state.borrow();
+                    st.queue
+                        .get(st.queue_idx)
+                        .and_then(|i| i.video_id().map(str::to_string))
+                };
+                if retry && let Some(id) = id {
+                    self.ctx.resolver.invalidate(&id);
+                    let idx = self.state.borrow().queue_idx;
+                    self.play_index(idx);
+                    self.state.borrow_mut().retried = true;
+                    return;
+                }
+                self.set_status(&format!("Playback error: {e}"));
+                self.skip_after_error();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ equalizer
+
+    fn apply_eq_from_ui(&self) {
+        let ui = self.ui();
+        let gains: Vec<f32> = ui.get_eq_gains().iter().collect();
+        let eq = &self.player.eq;
+        eq.set_enabled(ui.get_eq_enabled());
+        eq.set_preamp(ui.get_eq_preamp());
+        for (i, g) in gains.iter().enumerate() {
+            eq.set_gain(i, *g);
+        }
+        let mut c = self.ctx.config.lock().unwrap();
+        c.eq_enabled = ui.get_eq_enabled();
+        c.eq_preamp = ui.get_eq_preamp();
+        for (i, g) in gains.iter().enumerate().take(10) {
+            c.eq_gains[i] = *g;
+        }
+        c.save();
+    }
+
+    fn eq_preset(&self, i: usize) {
+        let Some((_, gains)) = config::PRESETS.get(i) else { return };
+        let ui = self.ui();
+        ui.set_eq_gains(ModelRc::new(VecModel::from(gains.to_vec())));
+        ui.set_eq_enabled(true);
+        // Headroom so boosts don't clip.
+        let max = gains.iter().cloned().fold(0.0f32, f32::max);
+        ui.set_eq_preamp(-(max * 0.5).round());
+        self.apply_eq_from_ui();
+    }
+
+    // ------------------------------------------------------------ accounts
+
+    fn render_accounts(&self) {
+        let ui = self.ui();
+        let c = self.ctx.config.lock().unwrap();
+        let list: Vec<AccountData> = c
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| AccountData {
+                name: a.name.as_str().into(),
+                byline: a.byline.as_str().into(),
+                photo: Image::default(),
+                active: i == c.active_account,
+            })
+            .collect();
+        ui.set_signed_in(c.active().is_some());
+        ui.set_active_account(list.get(c.active_account).cloned().unwrap_or_default());
+        ui.set_accounts(ModelRc::new(VecModel::from(list)));
+        let photos: Vec<(usize, String)> = c
+            .accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.photo_url.is_empty())
+            .map(|(i, a)| (i, a.photo_url.clone()))
+            .collect();
+        drop(c);
+        for (i, url) in photos {
+            self.ctx.thumbs.request(url, move |path| {
+                with_app(move |app| {
+                    let Ok(img) = Image::load_from_path(&path) else { return };
+                    let ui = app.ui();
+                    let accs = ui.get_accounts();
+                    if let Some(mut a) = accs.row_data(i) {
+                        a.photo = img.clone();
+                        let active = a.active;
+                        accs.set_row_data(i, a.clone());
+                        if active {
+                            ui.set_active_account(a);
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    fn add_account(self: &Rc<Self>) {
+        let ui = self.ui();
+        ui.set_signin_error("".into());
+        let creds = self.ctx.config.lock().unwrap().client.clone();
+        if !creds.is_set() {
+            ui.set_client_id(creds.client_id.as_str().into());
+            ui.set_client_secret(creds.client_secret.as_str().into());
+            ui.set_signin_step(1);
+            return;
+        }
+        self.start_device_flow();
+    }
+
+    fn save_client(self: &Rc<Self>) {
+        let ui = self.ui();
+        {
+            let mut c = self.ctx.config.lock().unwrap();
+            c.client.client_id = ui.get_client_id().trim().to_string();
+            c.client.client_secret = ui.get_client_secret().trim().to_string();
+            c.save();
+        }
+        self.start_device_flow();
+    }
+
+    fn start_device_flow(self: &Rc<Self>) {
+        let ui = self.ui();
+        ui.set_signin_step(3);
+        ui.set_signin_error("".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.ctx.signin_cancel.lock().unwrap() = cancel.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let creds = ctx.config.lock().unwrap().client.clone();
+            let code = match auth::request_device_code(&ctx.agent, &creds) {
+                Ok(c) => c,
+                Err(e) => {
+                    with_app(move |app| {
+                        let ui = app.ui();
+                        ui.set_signin_step(1);
+                        ui.set_signin_error(format!("{e:#}").into());
+                    });
+                    return;
+                }
+            };
+            let (user_code, url) = (code.user_code.clone(), code.verification_url.clone());
+            with_app(move |app| {
+                let ui = app.ui();
+                ui.set_device_code(user_code.as_str().into());
+                ui.set_device_url(url.as_str().into());
+                ui.set_signin_step(2);
+                open_url(&url);
+            });
+            let c2 = cancel.clone();
+            let result = auth::wait_for_approval(&ctx.agent, &creds, &code, &move || {
+                c2.load(Ordering::Relaxed)
+            })
+            .and_then(|mut acc| {
+                let info = ctx.api.account_info(&acc.access_token)?;
+                acc.name = info.name;
+                acc.byline = info.handle;
+                acc.photo_url = info.photo;
+                Ok(acc)
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            with_app(move |app| match result {
+                Ok(acc) => app.finish_signin(acc),
+                Err(e) => {
+                    let ui = app.ui();
+                    ui.set_signin_step(1);
+                    ui.set_signin_error(format!("{e:#}").into());
+                }
+            });
+        });
+    }
+
+    fn finish_signin(self: &Rc<Self>, acc: Account) {
+        {
+            let mut c = self.ctx.config.lock().unwrap();
+            // Same channel signed in again: replace it.
+            if let Some(i) = c
+                .accounts
+                .iter()
+                .position(|a| a.name == acc.name && a.byline == acc.byline)
+            {
+                c.accounts[i] = acc;
+                c.active_account = i;
+            } else {
+                c.accounts.push(acc);
+                c.active_account = c.accounts.len() - 1;
+            }
+            c.save();
+        }
+        self.ui().set_signin_step(0);
+        self.render_accounts();
+        self.navigate(0);
+    }
+
+    fn switch_account(self: &Rc<Self>, i: usize) {
+        {
+            let mut c = self.ctx.config.lock().unwrap();
+            if i >= c.accounts.len() {
+                return;
+            }
+            c.active_account = i;
+            c.save();
+        }
+        self.render_accounts();
+        let page = self.ui().get_page();
+        self.navigate(if page == 3 { 0 } else { page });
+    }
+
+    fn remove_account(self: &Rc<Self>, i: usize) {
+        {
+            let mut c = self.ctx.config.lock().unwrap();
+            if i >= c.accounts.len() {
+                return;
+            }
+            c.accounts.remove(i);
+            if c.active_account >= c.accounts.len() {
+                c.active_account = c.accounts.len().saturating_sub(1);
+            }
+            c.save();
+        }
+        self.render_accounts();
+        self.navigate(0);
+    }
+}
 
 fn main() -> anyhow::Result<()> {
-    let id = std::env::args().nth(1).unwrap_or_else(|| "dQw4w9WgXcQ".into());
+    let cfg = Config::load();
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_body(Some(Duration::from_secs(30)))
         .build()
         .into();
-    let r = resolver::Resolver::new(None);
-    let t = std::time::Instant::now();
-    let url = r.resolve(&id)?;
-    eprintln!("resolved in {:?}", t.elapsed());
-    let p = player::Player::new(agent, |e| eprintln!("event: {e:?}"))?;
-    p.set_volume(0.35);
-    p.send(player::Command::Load { url, start_paused: false });
-    std::thread::sleep(std::time::Duration::from_secs(4));
-    eprintln!("pos {:.2}", p.position());
-    p.send(player::Command::Seek(120.0));
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    eprintln!("pos after seek {:.2}", p.position());
-    p.eq.set_enabled(true);
-    p.eq.set_gain(0, 10.0);
-    p.eq.set_gain(1, 10.0);
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    eprintln!("pos {:.2}", p.position());
+
+    let ui = AppWindow::new()?;
+    let ctx = Arc::new(Ctx {
+        api: Client::new(agent.clone()),
+        resolver: Resolver::new(cfg.ytdlp_path.clone()),
+        thumbs: thumbs::Loader::new(agent.clone(), config::cache_dir().join("thumbs")),
+        agent: agent.clone(),
+        config: Mutex::new(cfg.clone()),
+        page_gen: AtomicU64::new(0),
+        track_gen: AtomicU64::new(0),
+        signin_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+    });
+
+    let player = Player::new(agent, |ev| with_app(move |app| app.on_player_event(ev)))?;
+    player.set_volume(cfg.volume);
+    player.eq.set_enabled(cfg.eq_enabled);
+    player.eq.set_preamp(cfg.eq_preamp);
+    for (i, g) in cfg.eq_gains.iter().enumerate() {
+        player.eq.set_gain(i, *g);
+    }
+    ui.set_volume(cfg.volume);
+    ui.set_eq_enabled(cfg.eq_enabled);
+    ui.set_eq_preamp(cfg.eq_preamp);
+    ui.set_eq_gains(ModelRc::new(VecModel::from(cfg.eq_gains.to_vec())));
+
+    let app = Rc::new(App {
+        ui: ui.as_weak(),
+        ctx,
+        player,
+        state: RefCell::new(State {
+            stack: vec![],
+            queue: vec![],
+            queue_idx: 0,
+            shuffle: false,
+            repeat: Repeat::Off,
+            duration: 0.0,
+            retried: false,
+            playing_requested: false,
+        }),
+        timer: Timer::default(),
+    });
+    APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+
+    macro_rules! cb {
+        ($on:ident, |$app:ident $(, $arg:ident)*| $body:expr) => {{
+            let w = Rc::downgrade(&app);
+            ui.$on(move |$($arg),*| {
+                if let Some($app) = w.upgrade() {
+                    $body
+                }
+            });
+        }};
+    }
+
+    cb!(on_navigate, |a, p| a.navigate(p));
+    cb!(on_go_back, |a| a.go_back());
+    cb!(on_search, |a, q| a.search(q.to_string()));
+    cb!(on_activate, |a, s, i| a.activate(s as usize, i as usize));
+    cb!(on_toggle_play, |a| a.toggle_play());
+    cb!(on_next, |a| a.next(true));
+    cb!(on_prev, |a| a.prev());
+    cb!(on_seek, |a, s| {
+        a.player.send(Command::Seek(s as f64));
+        a.ui().set_position(s);
+    });
+    cb!(on_set_volume, |a, v| {
+        a.player.set_volume(v);
+        let mut c = a.ctx.config.lock().unwrap();
+        c.volume = v;
+        c.save();
+    });
+    cb!(on_toggle_shuffle, |a| {
+        let s = !a.state.borrow().shuffle;
+        a.state.borrow_mut().shuffle = s;
+        a.ui().set_shuffle(s);
+    });
+    cb!(on_cycle_repeat, |a| {
+        let r = match a.state.borrow().repeat {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        };
+        a.state.borrow_mut().repeat = r;
+        a.ui().set_repeat_mode(r as i32);
+    });
+    cb!(on_play_queue_index, |a, i| a.play_index(i as usize));
+    cb!(on_eq_changed, |a| a.apply_eq_from_ui());
+    cb!(on_eq_preset, |a, i| a.eq_preset(i as usize));
+    cb!(on_switch_account, |a, i| a.switch_account(i as usize));
+    cb!(on_add_account, |a| a.add_account());
+    cb!(on_remove_account, |a, i| a.remove_account(i as usize));
+    cb!(on_save_client, |a| a.save_client());
+    cb!(on_open_device_url, |a| open_url(&a.ui().get_device_url()));
+    cb!(on_copy_code, |a| copy_to_clipboard(&a.ui().get_device_code()));
+    cb!(on_cancel_signin, |a| {
+        a.ctx.signin_cancel.lock().unwrap().store(true, Ordering::Relaxed);
+        a.ui().set_signin_step(0);
+    });
+
+    app.render_accounts();
+    app.navigate(0);
+    if !app.ctx.config.lock().unwrap().client.is_set() {
+        app.add_account();
+    }
+
+    ui.run()?;
+    APP.with(|a| a.borrow_mut().take());
     Ok(())
 }

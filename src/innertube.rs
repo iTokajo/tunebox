@@ -1,0 +1,460 @@
+//! Minimal YouTube Music (InnerTube WEB_REMIX) client.
+//!
+//! Responses are large and deeply nested; instead of modelling them we walk
+//! the JSON and pick out the few renderers that carry songs and cards. That
+//! keeps us resilient to layout changes and keeps memory low: the raw
+//! response is dropped as soon as the items are extracted.
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const BASE: &str = "https://music.youtube.com/youtubei/v1/";
+const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// Search filter: songs only.
+const SONGS_FILTER: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Song { video_id: String },
+    /// Something that opens a list page (playlist, album, artist, mix).
+    Browse { browse_id: String },
+    /// A mix/radio that starts playback (watch endpoint with playlist).
+    Watch { video_id: String, playlist_id: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub kind: Kind,
+    pub title: String,
+    pub subtitle: String,
+    pub duration: String,
+    pub thumb: String,
+}
+
+impl Item {
+    pub fn video_id(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Song { video_id } => Some(video_id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Section {
+    pub title: String,
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AccountInfo {
+    pub name: String,
+    pub handle: String,
+    pub photo: String,
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    hl: String,
+}
+
+fn client_version() -> String {
+    // Same scheme the web client uses: 1.YYYYMMDD.01.00 (a few days back
+    // so we never claim a version from the future).
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_sub(3 * 86_400);
+    let days = (secs / 86_400) as i64;
+    let (y, m, d) = civil_from_days(days);
+    format!("1.{y:04}{m:02}{d:02}.01.00")
+}
+
+/// Howard Hinnant's days → civil date.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+impl Client {
+    pub fn new(agent: ureq::Agent) -> Self {
+        Self {
+            agent,
+            hl: "en".into(),
+        }
+    }
+
+    fn post(&self, endpoint: &str, token: Option<&str>, mut body: Value) -> Result<Value> {
+        body["context"] = json!({
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": client_version(),
+                "hl": self.hl,
+            },
+            "user": {}
+        });
+        let mut req = self
+            .agent
+            .post(format!("{BASE}{endpoint}?prettyPrint=false"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("User-Agent", UA)
+            .header("X-Origin", "https://music.youtube.com");
+        if let Some(t) = token {
+            req = req.header("Authorization", &format!("Bearer {t}"));
+        }
+        let mut resp = req
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(body.to_string())
+            .with_context(|| format!("POST {endpoint}"))?;
+        let status = resp.status();
+        let text = resp
+            .body_mut()
+            .with_config()
+            .limit(16 << 20)
+            .read_to_string()?;
+        if !status.is_success() {
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+                .unwrap_or_else(|| text.chars().take(200).collect());
+            bail!("YouTube Music returned {status}: {msg}");
+        }
+        serde_json::from_str(&text).context("invalid JSON from YouTube Music")
+    }
+
+    pub fn search(&self, token: Option<&str>, query: &str) -> Result<Vec<Item>> {
+        let v = self.post(
+            "search",
+            token,
+            json!({ "query": query, "params": SONGS_FILTER }),
+        )?;
+        let mut out = Vec::new();
+        collect_items(&v, &mut out);
+        Ok(out)
+    }
+
+    /// Home feed, or any browse page (library, playlist, album, artist).
+    pub fn browse(&self, token: Option<&str>, browse_id: &str) -> Result<Vec<Section>> {
+        let v = self.post("browse", token, json!({ "browseId": browse_id }))?;
+        Ok(collect_sections(&v))
+    }
+
+    /// Radio / up-next queue for a song.
+    pub fn radio(
+        &self,
+        token: Option<&str>,
+        video_id: &str,
+        playlist_id: Option<&str>,
+    ) -> Result<Vec<Item>> {
+        let pl = playlist_id
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("RDAMVM{video_id}"));
+        let mut body = json!({
+            "playlistId": pl,
+            "isAudioOnly": true,
+            "enablePersistentPlaylistPanel": true,
+            "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+        });
+        if !video_id.is_empty() {
+            body["videoId"] = json!(video_id);
+        }
+        let v = self.post("next", token, body)?;
+        let mut out = Vec::new();
+        walk(&v, &mut |k, r| {
+            if k == "playlistPanelVideoRenderer" {
+                if let Some(it) = parse_panel_video(r) {
+                    out.push(it);
+                }
+                return false;
+            }
+            true
+        });
+        Ok(out)
+    }
+
+    pub fn account_info(&self, token: &str) -> Result<AccountInfo> {
+        let v = self.post("account/account_menu", Some(token), json!({}))?;
+        let mut info = None;
+        walk(&v, &mut |k, r| {
+            if k == "activeAccountHeaderRenderer" {
+                info = Some(AccountInfo {
+                    name: text(&r["accountName"]),
+                    handle: text(&r["channelHandle"]),
+                    photo: best_thumb(&r["accountPhoto"]["thumbnails"], 88),
+                });
+                return false;
+            }
+            true
+        });
+        info.context("account menu did not include the signed-in account")
+    }
+}
+
+/// Depth-first walk calling `f(key, value)` for every object member; if `f`
+/// returns false the value's children are skipped.
+fn walk(v: &Value, f: &mut dyn FnMut(&str, &Value) -> bool) {
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                if f(k, child) {
+                    walk(child, f);
+                }
+            }
+        }
+        Value::Array(a) => {
+            for child in a {
+                walk(child, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Concatenated text of a `{runs:[{text}]}` or `{simpleText}` node.
+fn text(v: &Value) -> String {
+    if let Some(s) = v["simpleText"].as_str() {
+        return s.to_string();
+    }
+    v["runs"]
+        .as_array()
+        .map(|runs| runs.iter().filter_map(|r| r["text"].as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// Picks the smallest thumbnail at least `px` wide and, for resizable
+/// googleusercontent URLs, asks the server for exactly that size.
+fn best_thumb(thumbs: &Value, px: u32) -> String {
+    let Some(list) = thumbs.as_array() else {
+        return String::new();
+    };
+    let pick = list
+        .iter()
+        .filter(|t| t["width"].as_u64().unwrap_or(0) >= px as u64)
+        .min_by_key(|t| t["width"].as_u64().unwrap_or(u64::MAX))
+        .or_else(|| list.last());
+    let url = pick
+        .and_then(|t| t["url"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    if url.contains("googleusercontent.com")
+        && let Some(i) = url.rfind("=w")
+    {
+        return format!("{}=w{px}-h{px}-l90-rj", &url[..i]);
+    }
+    if url.starts_with("//") {
+        return format!("https:{url}");
+    }
+    url
+}
+
+fn thumbs_of(r: &Value) -> &Value {
+    for p in [
+        &r["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"],
+        &r["thumbnailRenderer"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"],
+        &r["thumbnail"]["thumbnails"],
+    ] {
+        if p.is_array() {
+            return p;
+        }
+    }
+    &Value::Null
+}
+
+fn endpoint_kind(ep: &Value) -> Option<Kind> {
+    if let Some(w) = ep.get("watchEndpoint") {
+        let vid = w["videoId"].as_str();
+        let pl = w["playlistId"].as_str();
+        return match (vid, pl) {
+            (Some(v), _) => Some(Kind::Song {
+                video_id: v.to_string(),
+            }),
+            (None, Some(p)) => Some(Kind::Watch {
+                video_id: String::new(),
+                playlist_id: p.to_string(),
+            }),
+            _ => None,
+        };
+    }
+    if let Some(w) = ep.get("watchPlaylistEndpoint") {
+        return w["playlistId"].as_str().map(|p| Kind::Watch {
+            video_id: String::new(),
+            playlist_id: p.to_string(),
+        });
+    }
+    ep["browseEndpoint"]["browseId"]
+        .as_str()
+        .map(|b| Kind::Browse {
+            browse_id: b.to_string(),
+        })
+}
+
+fn parse_list_item(r: &Value) -> Option<Item> {
+    let cols = r["flexColumns"].as_array()?;
+    let col_text = |i: usize| -> &Value {
+        cols.get(i)
+            .map(|c| &c["musicResponsiveListItemFlexColumnRenderer"]["text"])
+            .unwrap_or(&Value::Null)
+    };
+    let title = text(col_text(0));
+    let subtitle = (1..cols.len())
+        .map(|i| text(col_text(i)))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" • ");
+    let kind = if let Some(v) = r["playlistItemData"]["videoId"].as_str() {
+        Kind::Song {
+            video_id: v.to_string(),
+        }
+    } else if let Some(k) = col_text(0)["runs"][0]
+        .get("navigationEndpoint")
+        .and_then(endpoint_kind)
+    {
+        k
+    } else if let Some(k) = r.get("navigationEndpoint").and_then(endpoint_kind) {
+        k
+    } else {
+        // Unplayable rows (e.g. greyed-out tracks) have no endpoint.
+        return None;
+    };
+    let duration = &r["fixedColumns"][0]["musicResponsiveListItemFixedColumnRenderer"]["text"];
+    Some(Item {
+        kind,
+        title,
+        subtitle,
+        duration: text(duration),
+        thumb: best_thumb(thumbs_of(r), 120),
+    })
+}
+
+fn parse_two_row(r: &Value) -> Option<Item> {
+    let kind = r
+        .get("navigationEndpoint")
+        .and_then(endpoint_kind)
+        .or_else(|| r["title"]["runs"][0].get("navigationEndpoint").and_then(endpoint_kind))?;
+    Some(Item {
+        kind,
+        title: text(&r["title"]),
+        subtitle: text(&r["subtitle"]),
+        duration: String::new(),
+        thumb: best_thumb(thumbs_of(r), 226),
+    })
+}
+
+fn parse_panel_video(r: &Value) -> Option<Item> {
+    let vid = r["videoId"]
+        .as_str()
+        .or_else(|| r["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str())?;
+    let byline = text(&r["longBylineText"]);
+    // "Artist • 1.2B views • 19M likes" → keep artist/album parts only.
+    let subtitle = byline
+        .split(" • ")
+        .filter(|p| !p.ends_with("views") && !p.ends_with("likes"))
+        .collect::<Vec<_>>()
+        .join(" • ");
+    Some(Item {
+        kind: Kind::Song {
+            video_id: vid.to_string(),
+        },
+        title: text(&r["title"]),
+        subtitle,
+        duration: text(&r["lengthText"]),
+        thumb: best_thumb(thumbs_of(r), 120),
+    })
+}
+
+fn collect_items(v: &Value, out: &mut Vec<Item>) {
+    walk(v, &mut |k, r| match k {
+        "musicResponsiveListItemRenderer" => {
+            out.extend(parse_list_item(r));
+            false
+        }
+        "musicTwoRowItemRenderer" => {
+            out.extend(parse_two_row(r));
+            false
+        }
+        _ => true,
+    });
+}
+
+fn collect_sections(v: &Value) -> Vec<Section> {
+    let mut sections = Vec::new();
+    walk(v, &mut |k, r| match k {
+        "musicCarouselShelfRenderer" => {
+            let title = text(&r["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"]);
+            let mut items = Vec::new();
+            collect_items(&r["contents"], &mut items);
+            if !items.is_empty() {
+                sections.push(Section { title, items });
+            }
+            false
+        }
+        "musicShelfRenderer" | "musicPlaylistShelfRenderer" | "gridRenderer" => {
+            let title = text(&r["title"]);
+            let title = if title.is_empty() {
+                text(&r["header"]["gridHeaderRenderer"]["title"])
+            } else {
+                title
+            };
+            let mut items = Vec::new();
+            collect_items(&r["contents"], &mut items);
+            collect_items(&r["items"], &mut items);
+            if !items.is_empty() {
+                sections.push(Section { title, items });
+            }
+            false
+        }
+        _ => true,
+    });
+    sections
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_date() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_433), (2025, 12, 11));
+    }
+
+    #[test]
+    fn thumb_is_resized() {
+        let t = json!([{"url":"https://yt3.googleusercontent.com/abc=w60-h60-l90-rj","width":60}]);
+        assert_eq!(
+            best_thumb(&t, 120),
+            "https://yt3.googleusercontent.com/abc=w120-h120-l90-rj"
+        );
+    }
+
+    #[test]
+    fn parses_search_row() {
+        let r = json!({
+            "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [
+                {"url": "https://lh3.googleusercontent.com/x=w60-h60", "width": 60}]}}},
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist"}, {"text": " • "}, {"text": "3:21"}]}}}
+            ],
+            "playlistItemData": {"videoId": "abc"}
+        });
+        let it = parse_list_item(&r).unwrap();
+        assert_eq!(it.title, "Song");
+        assert_eq!(it.subtitle, "Artist • 3:21");
+        assert_eq!(it.video_id(), Some("abc"));
+    }
+}

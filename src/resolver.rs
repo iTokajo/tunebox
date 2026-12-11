@@ -30,9 +30,6 @@ impl Resolver {
         }
     }
 
-    pub fn ytdlp_path(&self) -> &str {
-        &self.ytdlp
-    }
 
     /// Starts resolving in the background if not cached.
     pub fn prefetch(&self, video_id: &str) {
