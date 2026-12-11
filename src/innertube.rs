@@ -210,6 +210,32 @@ impl Client {
         Ok((items, continuation_of(&v)))
     }
 
+    /// Personalised music shelves from the TV app's Music tab, e.g.
+    /// "Forgotten favorites" and "Artist mixes for you".
+    pub fn tv_music_shelves(&self, token: &str) -> Result<Vec<Section>> {
+        let v = self.post(Api::Tv, "browse", Some(token), json!({ "browseId": "FEtopics_music" }))?;
+        let mut out = Vec::new();
+        walk(&v, &mut |k, r| {
+            if k == "shelfRenderer" {
+                let mut title = String::new();
+                walk(&r["headerRenderer"], &mut |k2, t| {
+                    if k2 == "title" && title.is_empty() {
+                        title = text(t);
+                    }
+                    title.is_empty()
+                });
+                let mut items = Vec::new();
+                collect_tiles(r, &mut items);
+                if !items.is_empty() {
+                    out.push(Section { title, items, carousel: true });
+                }
+                return false;
+            }
+            true
+        });
+        Ok(out)
+    }
+
     /// The signed-in user's playlists (first card: Liked music).
     pub fn library_playlists(&self, token: &str) -> Result<Vec<Item>> {
         let v = self.post(Api::Tv, "browse", Some(token), json!({ "browseId": "FElibrary" }))?;

@@ -15,6 +15,17 @@ pub struct Config {
     pub eq_gains: [f32; 10],
     pub eq_preamp: f32,
     pub ytdlp_path: Option<String>,
+    /// Recently played songs, newest first (local "Listen again").
+    pub history: Vec<HistoryEntry>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub video_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub thumb: String,
+    pub duration: String,
 }
 
 impl Default for Config {
@@ -28,6 +39,7 @@ impl Default for Config {
             eq_gains: [0.0; 10],
             eq_preamp: 0.0,
             ytdlp_path: None,
+            history: Vec::new(),
         }
     }
 }

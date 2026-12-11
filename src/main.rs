@@ -120,6 +120,131 @@ fn with_app(f: impl FnOnce(&Rc<App>) + Send + 'static) {
     });
 }
 
+/// Builds Home in YouTube Music's order, fetching the parts in parallel:
+/// Listen again (local history), Quick picks (radio from what you played
+/// last), the TV Music tab's personal shelves (Forgotten favorites, mixes),
+/// New releases, your playlists, then the public music home.
+fn home_sections(ctx: &Ctx, home_id: &str) -> anyhow::Result<Vec<Section>> {
+    let token = ctx.token()?;
+    let history: Vec<Item> = ctx
+        .config
+        .lock()
+        .unwrap()
+        .history
+        .iter()
+        .map(|h| Item {
+            kind: Kind::Song {
+                video_id: h.video_id.clone(),
+            },
+            title: h.title.clone(),
+            subtitle: h.subtitle.clone(),
+            duration: h.duration.clone(),
+            thumb: h.thumb.clone(),
+        })
+        .collect();
+    let api = &ctx.api;
+    let log = |what: &str, e: anyhow::Error| {
+        eprintln!("home: {what} failed: {e:#}");
+    };
+    let (quick, tv, explore, playlists, public) = std::thread::scope(|sc| {
+        let t = token.as_deref();
+        let seed = history.first().and_then(|i| i.video_id().map(str::to_string));
+        let quick = sc.spawn(move || -> anyhow::Result<Vec<Item>> {
+            let seed = match seed {
+                Some(s) => s,
+                None => match t {
+                    Some(t) => {
+                        let (liked, _) = api.tv_page(t, Some("VLLM"), None)?;
+                        match liked.iter().find_map(|i| i.video_id().map(str::to_string)) {
+                            Some(s) => s,
+                            None => return Ok(vec![]),
+                        }
+                    }
+                    None => return Ok(vec![]),
+                },
+            };
+            let mut items = api.radio(&seed, None)?;
+            items.retain(|i| i.video_id() != Some(seed.as_str()));
+            items.truncate(20);
+            Ok(items)
+        });
+        let tv = sc.spawn(move || match t {
+            Some(t) => api.tv_music_shelves(t),
+            None => Ok(vec![]),
+        });
+        let explore = sc.spawn(|| api.browse("FEmusic_explore"));
+        let playlists = sc.spawn(move || match t {
+            Some(t) => api.library_playlists(t),
+            None => Ok(vec![]),
+        });
+        let public = sc.spawn(|| api.browse(home_id));
+        (
+            quick.join().unwrap(),
+            tv.join().unwrap(),
+            explore.join().unwrap(),
+            playlists.join().unwrap(),
+            public.join().unwrap(),
+        )
+    });
+
+    let mut out = Vec::new();
+    if !history.is_empty() {
+        out.push(Section {
+            title: "Listen again".into(),
+            items: history.into_iter().take(20).collect(),
+            carousel: true,
+        });
+    }
+    match quick {
+        Ok(items) if !items.is_empty() => out.push(Section {
+            title: "Quick picks".into(),
+            items,
+            carousel: true,
+        }),
+        Ok(_) => {}
+        Err(e) => log("quick picks", e),
+    }
+    match tv {
+        Ok(mut shelves) => {
+            // Forgotten favorites first, like YouTube Music.
+            shelves.sort_by_key(|s| !s.title.to_lowercase().contains("forgotten"));
+            out.extend(shelves);
+        }
+        Err(e) => log("music shelves", e),
+    }
+    match explore {
+        Ok(secs) => {
+            if let Some(mut s) = secs
+                .into_iter()
+                .find(|s| s.title.to_lowercase().starts_with("new albums"))
+            {
+                s.title = "New releases".into();
+                out.push(s);
+            }
+        }
+        Err(e) => log("new releases", e),
+    }
+    match playlists {
+        Ok(items) if !items.is_empty() => out.push(Section {
+            title: "Your playlists".into(),
+            items,
+            carousel: true,
+        }),
+        Ok(_) => {}
+        Err(e) => log("playlists", e),
+    }
+    match public {
+        Ok(secs) => out.extend(secs),
+        Err(e) => {
+            if out.is_empty() {
+                return Err(e);
+            }
+            log("public home", e);
+        }
+    }
+    Ok(out)
+}
+
 fn fmt_time(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     if s >= 3600 {
@@ -222,15 +347,19 @@ impl App {
     /// first time) and requests their thumbnails.
     fn append_section_rows(&self, si: usize, section: &Section, from: usize, tgen: u64) {
         let model = self.rows.borrow().clone();
-        let all_browse = section.items.iter().all(|i| !matches!(i.kind, Kind::Song { .. }));
-        let grid = section.carousel && !all_browse;
+        let all_songs = section.items.iter().all(|i| matches!(i.kind, Kind::Song { .. }));
+        let grid = section.carousel && all_songs;
+        // Mixed shelves (songs and playlists) are shown as cards too.
+        let all_browse = !grid
+            && (section.carousel
+                || section.items.iter().all(|i| !matches!(i.kind, Kind::Song { .. })));
         let chips = all_browse && section.items.iter().all(|i| i.thumb.is_empty());
         let empty = || ItemData::default();
         // (row index, index inside the row's items, url)
         let mut thumbs: Vec<(usize, Option<usize>, String)> = Vec::new();
         // Physical pixels: song rows show 48pt thumbnails, cards 148pt.
         let card_px = if grid { 96 } else { 296 };
-        if from == 0 && !section.title.is_empty() && !(section.carousel && !all_browse) {
+        if from == 0 && !section.title.is_empty() && !grid {
             model.push(RowData {
                 kind: 0,
                 title: section.title.as_str().into(),
@@ -399,21 +528,7 @@ impl App {
                         items: api.search(&page.source)?,
                         ..Default::default()
                     }],
-                    0 => {
-                        // Personal shelf first (if signed in), then the public music home.
-                        let mut out = Vec::new();
-                        match ctx.token() {
-                            Ok(Some(t)) => out.push(Section {
-                                title: "Your playlists".into(),
-                                items: api.library_playlists(&t)?,
-                                ..Default::default()
-                            }),
-                            Ok(None) => {}
-                            Err(e) => return Err(e),
-                        }
-                        out.extend(api.browse(&page.source)?);
-                        out
-                    }
+                    0 => home_sections(&ctx, &page.source)?,
                     2 => {
                         let Some(t) = ctx.token()? else {
                             anyhow::bail!("Sign in to see your library.");
@@ -550,7 +665,7 @@ impl App {
         let Some(item) = section.items.get(ii).cloned() else { return };
         match &item.kind {
             Kind::Song { video_id } => {
-                if page_kind == 2 || page_kind == 3 {
+                if page_kind == 2 || page_kind == 3 || section.carousel {
                     // Library/playlist/album page: queue the whole list from here.
                     let songs: Vec<Item> = section
                         .items
@@ -696,6 +811,22 @@ impl App {
         now.playing = true;
         ui.set_now(now);
         *self.now_meta.borrow_mut() = (item.title.clone(), item.subtitle.clone(), item.thumb.clone());
+        {
+            let mut c = self.ctx.config.lock().unwrap();
+            c.history.retain(|h| h.video_id != video_id);
+            c.history.insert(
+                0,
+                config::HistoryEntry {
+                    video_id: video_id.clone(),
+                    title: item.title.clone(),
+                    subtitle: item.subtitle.clone(),
+                    thumb: item.thumb.clone(),
+                    duration: item.duration.clone(),
+                },
+            );
+            c.history.truncate(60);
+            c.save();
+        }
         self.media_update(Some(0.0));
         self.update_queue_highlight();
         if !item.thumb.is_empty() {
@@ -783,6 +914,60 @@ impl App {
         }
     }
 
+    /// Queue ran out: append recommendations based on the last track and
+    /// keep playing, like YouTube Music's autoplay.
+    fn autoplay(self: &Rc<Self>) {
+        let (seed, known): (Option<String>, std::collections::HashSet<String>) = {
+            let st = self.state.borrow();
+            (
+                st.queue
+                    .get(st.queue_idx)
+                    .and_then(|i| i.video_id().map(str::to_string)),
+                st.queue
+                    .iter()
+                    .filter_map(|i| i.video_id().map(str::to_string))
+                    .collect(),
+            )
+        };
+        let Some(seed) = seed else { return };
+        self.ui().set_buffering(true);
+        let tgen = self.ctx.track_gen.load(Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = ctx.api.radio(&seed, None);
+            with_app(move |app| {
+                if app.ctx.track_gen.load(Ordering::Relaxed) != tgen {
+                    return; // the user started something else meanwhile
+                }
+                app.ui().set_buffering(false);
+                let fresh: Vec<Item> = match res {
+                    Ok(items) => items
+                        .into_iter()
+                        .filter(|i| i.video_id().is_some_and(|v| !known.contains(v)))
+                        .collect(),
+                    Err(e) => {
+                        app.set_status(&format!("Couldn't load recommendations: {e:#}"));
+                        vec![]
+                    }
+                };
+                if fresh.is_empty() {
+                    app.ui().set_playing(false);
+                    app.state.borrow_mut().playing_requested = false;
+                    app.media_update(None);
+                    return;
+                }
+                let next = {
+                    let mut st = app.state.borrow_mut();
+                    let n = st.queue.len();
+                    st.queue.extend(fresh);
+                    n
+                };
+                app.render_queue();
+                app.play_index(next);
+            });
+        });
+    }
+
     fn prefetch_next(&self) {
         let st = self.state.borrow();
         if st.shuffle {
@@ -796,6 +981,9 @@ impl App {
     fn next(self: &Rc<Self>, user: bool) {
         match self.next_index(user) {
             Some(i) => self.play_index(i),
+            None if self.state.borrow().repeat == Repeat::Off && !self.state.borrow().queue.is_empty() => {
+                self.autoplay()
+            }
             None => {
                 let ui = self.ui();
                 ui.set_playing(false);
