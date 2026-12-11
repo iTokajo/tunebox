@@ -44,7 +44,7 @@ impl Ctx {
         let (client, mut acc) = {
             let c = self.config.lock().unwrap();
             match c.active() {
-                Some(a) => (c.client.clone(), a.clone()),
+                Some(a) => (auth::ClientCredentials::effective(&c.client), a.clone()),
                 None => return Ok(None),
             }
         };
@@ -791,7 +791,7 @@ impl App {
     fn add_account(self: &Rc<Self>) {
         let ui = self.ui();
         ui.set_signin_error("".into());
-        let creds = self.ctx.config.lock().unwrap().client.clone();
+        let creds = auth::ClientCredentials::effective(&self.ctx.config.lock().unwrap().client);
         if !creds.is_set() {
             ui.set_client_id(creds.client_id.as_str().into());
             ui.set_client_secret(creds.client_secret.as_str().into());
@@ -820,7 +820,7 @@ impl App {
         *self.ctx.signin_cancel.lock().unwrap() = cancel.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let creds = ctx.config.lock().unwrap().client.clone();
+            let creds = auth::ClientCredentials::effective(&ctx.config.lock().unwrap().client);
             let code = match auth::request_device_code(&ctx.agent, &creds) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1017,6 +1017,7 @@ fn main() -> anyhow::Result<()> {
     cb!(on_add_account, |a| a.add_account());
     cb!(on_remove_account, |a, i| a.remove_account(i as usize));
     cb!(on_save_client, |a| a.save_client());
+    cb!(on_start_signin, |a| a.add_account());
     cb!(on_open_device_url, |a| open_url(&a.ui().get_device_url()));
     cb!(on_copy_code, |a| copy_to_clipboard(&a.ui().get_device_code()));
     cb!(on_cancel_signin, |a| {
@@ -1026,8 +1027,9 @@ fn main() -> anyhow::Result<()> {
 
     app.render_accounts();
     app.navigate(0);
-    if !app.ctx.config.lock().unwrap().client.is_set() {
-        app.add_account();
+    // First run: offer sign-in (the user can skip and browse anonymously).
+    if app.ctx.config.lock().unwrap().accounts.is_empty() {
+        app.ui().set_signin_step(4);
     }
 
     ui.run()?;

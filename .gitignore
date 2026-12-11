@@ -1,2 +1,4 @@
 /target
 .DS_Store
+oauth_client.json
+client_secret*.json

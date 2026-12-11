@@ -18,6 +18,19 @@ pub struct ClientCredentials {
 }
 
 impl ClientCredentials {
+    /// The client compiled into this build (see build.rs), if any.
+    pub fn embedded() -> Self {
+        Self {
+            client_id: env!("YTM_EMBEDDED_CLIENT_ID").to_string(),
+            client_secret: env!("YTM_EMBEDDED_CLIENT_SECRET").to_string(),
+        }
+    }
+
+    /// The saved override if present, otherwise the embedded client.
+    pub fn effective(saved: &Self) -> Self {
+        if saved.is_set() { saved.clone() } else { Self::embedded() }
+    }
+
     pub fn is_set(&self) -> bool {
         !self.client_id.trim().is_empty() && !self.client_secret.trim().is_empty()
     }

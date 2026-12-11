@@ -267,7 +267,7 @@ export component AppWindow inherits Window {
     callback add-account();
     callback remove-account(int);
 
-    // 0 hidden, 1 enter client credentials, 2 show device code, 3 working
+    // 0 hidden, 1 enter client credentials, 2 show device code, 3 working, 4 welcome
     in-out property <int> signin-step;
     in-out property <string> client-id;
     in-out property <string> client-secret;
@@ -275,6 +275,7 @@ export component AppWindow inherits Window {
     in property <string> device-url;
     in property <string> signin-error;
     callback save-client();
+    callback start-signin();
     callback open-device-url();
     callback copy-code();
     callback cancel-signin();
@@ -656,6 +657,20 @@ export component AppWindow inherits Window {
                         Button { text: "Cancel"; clicked => { root.cancel-signin(); } }
                         Button { text: "Copy code"; clicked => { root.copy-code(); } }
                         Button { text: "Open browser"; primary: true; clicked => { root.open-device-url(); } }
+                    }
+                }
+                if signin-step == 4: VerticalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "Sign in to see your library, playlists and recommendations. Google will ask which account or channel to use.";
+                        color: Theme.dim; wrap: word-wrap;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button { text: "Not now"; clicked => { root.cancel-signin(); } }
+                        Button { text: "Sign in with Google"; primary: true; clicked => { root.start-signin(); } }
                     }
                 }
                 if signin-step == 3: VerticalLayout {
