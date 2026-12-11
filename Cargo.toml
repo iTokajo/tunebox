@@ -1,0 +1,25 @@
+[package]
+name = "ytmusic"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cpal = "0.18"
+ureq = { version = "3", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "7"
+anyhow = "1"
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "software-renderer-systemfonts", "image-default-formats", "accessibility"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "isomp4", "opt-simd"] }
+rubato = { version = "5.1.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[build-dependencies]
+slint-build = "1.19.1"
