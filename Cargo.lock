@@ -6666,6 +6666,7 @@ dependencies = [
  "anyhow",
  "cpal",
  "dirs",
+ "image",
  "rubato",
  "serde",
  "serde_json",

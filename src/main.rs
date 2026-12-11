@@ -223,10 +223,13 @@ impl App {
     fn append_section_rows(&self, si: usize, section: &Section, from: usize, tgen: u64) {
         let model = self.rows.borrow().clone();
         let all_browse = section.items.iter().all(|i| !matches!(i.kind, Kind::Song { .. }));
+        let grid = section.carousel && !all_browse;
         let chips = all_browse && section.items.iter().all(|i| i.thumb.is_empty());
         let empty = || ItemData::default();
         // (row index, index inside the row's items, url)
         let mut thumbs: Vec<(usize, Option<usize>, String)> = Vec::new();
+        // Physical pixels: song rows show 48pt thumbnails, cards 148pt.
+        let card_px = if grid { 96 } else { 296 };
         if from == 0 && !section.title.is_empty() && !(section.carousel && !all_browse) {
             model.push(RowData {
                 kind: 0,
@@ -235,7 +238,6 @@ impl App {
                 ..Default::default()
             });
         }
-        let grid = section.carousel && !all_browse;
         if grid {
             if from == 0 {
                 let row = model.row_count();
@@ -293,7 +295,8 @@ impl App {
         }
         for (row, sub, url) in thumbs {
             let ctx = self.ctx.clone();
-            self.ctx.thumbs.request(url, move |path| {
+            let px = if sub.is_some() { card_px } else { 96 };
+            self.ctx.thumbs.request(url, px, move |path| {
                 with_app(move |app| {
                     if ctx.page_gen.load(Ordering::Relaxed) != tgen {
                         return;
@@ -653,7 +656,7 @@ impl App {
             }
             let weak = Rc::downgrade(&vm);
             let _ = weak; // VecModel is !Send; re-find it via the UI instead.
-            self.ctx.thumbs.request(it.thumb.clone(), move |path| {
+            self.ctx.thumbs.request(it.thumb.clone(), 96, move |path| {
                 with_app(move |app| {
                     let Ok(img) = Image::load_from_path(&path) else { return };
                     let q = app.ui().get_queue();
@@ -697,7 +700,7 @@ impl App {
         self.update_queue_highlight();
         if !item.thumb.is_empty() {
             let ctx = self.ctx.clone();
-            self.ctx.thumbs.request(item.thumb.clone(), move |path| {
+            self.ctx.thumbs.request(item.thumb.clone(), 104, move |path| {
                 with_app(move |app| {
                     if ctx.track_gen.load(Ordering::Relaxed) != tgen {
                         return;
@@ -997,7 +1000,7 @@ impl App {
             .collect();
         drop(c);
         for (i, url) in photos {
-            self.ctx.thumbs.request(url, move |path| {
+            self.ctx.thumbs.request(url, 80, move |path| {
                 with_app(move |app| {
                     let Ok(img) = Image::load_from_path(&path) else { return };
                     let ui = app.ui();
