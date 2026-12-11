@@ -38,8 +38,9 @@ impl Resolver {
         // Get yt-dlp ready (download or weekly update) before the first song.
         let t = this.clone();
         std::thread::spawn(move || {
-            if let Err(e) = t.ytdlp.path(&*t.status) {
-                (t.status)(&format!("{e:#}"));
+            match t.ytdlp.path(&*t.status) {
+                Ok(p) => t.ytdlp.warm_up(&p),
+                Err(e) => (t.status)(&format!("{e:#}")),
             }
             t.ytdlp.maybe_update();
         });

@@ -6676,6 +6676,7 @@ dependencies = [
  "anyhow",
  "cpal",
  "dirs",
+ "flate2",
  "image",
  "rubato",
  "serde",

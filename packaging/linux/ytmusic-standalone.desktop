@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=YTMusic Standalone
+Comment=Lightweight audio-only music player
+Exec=ytmusic-standalone
+Icon=ytmusic-standalone
+Categories=AudioVideo;Audio;Player;
+Terminal=false
+StartupWMClass=ytmusic

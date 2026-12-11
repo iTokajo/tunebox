@@ -11,6 +11,7 @@ mod ring;
 mod sha256;
 mod stream;
 mod thumbs;
+mod unzip;
 mod ytdlp;
 
 use auth::Account;

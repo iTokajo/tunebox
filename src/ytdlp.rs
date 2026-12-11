@@ -13,16 +13,18 @@ use std::time::{Duration, SystemTime};
 const RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/";
 const UPDATE_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// Release asset for this platform.
-fn asset_name() -> Option<&'static str> {
+/// Release asset for this platform and the executable inside it. These are
+/// the unpacked ("onedir") builds: they start in well under a second, while
+/// the single-file builds unpack themselves for ~5 s on every run.
+fn asset() -> Option<(&'static str, &'static str)> {
     if cfg!(target_os = "macos") {
-        Some("yt-dlp_macos")
+        Some(("yt-dlp_macos.zip", "yt-dlp_macos"))
     } else if cfg!(target_os = "windows") {
-        Some("yt-dlp.exe")
+        Some(("yt-dlp_win.zip", "yt-dlp.exe"))
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some("yt-dlp_linux")
+        Some(("yt-dlp_linux.zip", "yt-dlp_linux"))
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some("yt-dlp_linux_aarch64")
+        Some(("yt-dlp_linux_aarch64.zip", "yt-dlp_linux_aarch64"))
     } else {
         None
     }
@@ -30,6 +32,10 @@ fn asset_name() -> Option<&'static str> {
 
 fn exe_name() -> &'static str {
     if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }
+}
+
+fn dist_dir() -> PathBuf {
+    managed_dir().join("yt-dlp")
 }
 
 pub fn managed_dir() -> PathBuf {
@@ -40,7 +46,8 @@ pub fn managed_dir() -> PathBuf {
 }
 
 pub fn managed_path() -> PathBuf {
-    managed_dir().join(exe_name())
+    let exe = asset().map(|a| a.1).unwrap_or(exe_name());
+    dist_dir().join(exe)
 }
 
 /// yt-dlp on PATH or in common install folders (GUI apps on macOS don't get
@@ -136,7 +143,7 @@ impl YtDlp {
     }
 
     fn download(&self) -> Result<PathBuf> {
-        let Some(asset) = asset_name() else {
+        let Some((zip_name, _)) = asset() else {
             bail!("no official yt-dlp build for this platform; install yt-dlp and restart");
         };
         let sums = String::from_utf8_lossy(&self.get_bytes(&format!("{RELEASE}SHA2-256SUMS"), 1 << 20)?)
@@ -145,40 +152,76 @@ impl YtDlp {
             .lines()
             .find_map(|l| {
                 let (hash, name) = l.split_once(char::is_whitespace)?;
-                (name.trim().trim_start_matches('*') == asset).then(|| hash.to_lowercase())
+                (name.trim().trim_start_matches('*') == zip_name).then(|| hash.to_lowercase())
             })
-            .with_context(|| format!("{asset} missing from the release checksums"))?;
-        let bytes = self.get_bytes(&format!("{RELEASE}{asset}"), 200 << 20)?;
-        let actual = crate::sha256::hex(&bytes);
-        if actual != expected {
-            bail!("checksum mismatch for {asset}");
+            .with_context(|| format!("{zip_name} missing from the release checksums"))?;
+        let bytes = self.get_bytes(&format!("{RELEASE}{zip_name}"), 300 << 20)?;
+        if crate::sha256::hex(&bytes) != expected {
+            bail!("checksum mismatch for {zip_name}");
         }
-        let dir = managed_dir();
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!("{}.part", exe_name()));
-        std::fs::write(&tmp, &bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        }
-        let path = managed_path();
-        std::fs::rename(&tmp, &path)?;
+        let root = managed_dir();
+        std::fs::create_dir_all(&root)?;
+        let tmp = root.join("yt-dlp.new");
+        let _ = std::fs::remove_dir_all(&tmp);
+        crate::unzip::extract(&bytes, &tmp)?;
+        drop(bytes);
+        let dist = dist_dir();
+        let _ = std::fs::remove_dir_all(&dist);
+        std::fs::rename(&tmp, &dist)?;
+        // Old single-file build from earlier versions of the app.
+        let _ = std::fs::remove_file(root.join(exe_name()));
         stamp_update();
+        let path = managed_path();
+        if !path.is_file() {
+            bail!("{} missing from {zip_name}", path.display());
+        }
         Ok(path)
     }
 
-    /// Runs `yt-dlp -U` on our managed copy at most once a week.
+    /// Pays the one-time first-launch cost (e.g. macOS scanning the new
+    /// files) in the background, before the user presses play.
+    pub fn warm_up(&self, path: &Path) {
+        let _ = command(path).arg("--version").output();
+    }
+
+    /// Once a week, installs a newer yt-dlp release if there is one.
     pub fn maybe_update(&self) {
         let path = managed_path();
         if !path.is_file() || !update_due() {
             return;
         }
         stamp_update();
-        match command(&path).arg("-U").output() {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => eprintln!("yt-dlp update failed: {}", String::from_utf8_lossy(&o.stderr)),
-            Err(e) => eprintln!("yt-dlp update failed: {e}"),
+        let installed = command(&path)
+            .arg("--version")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        // /releases/latest redirects to /releases/tag/<version>.
+        let latest = self
+            .agent
+            .get("https://github.com/yt-dlp/yt-dlp/releases/latest")
+            .config()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .call()
+            .ok()
+            .and_then(|r| {
+                r.headers()
+                    .get("location")
+                    .and_then(|l| l.to_str().ok())
+                    .and_then(|l| l.rsplit('/').next())
+                    .map(str::to_string)
+            });
+        if let Some(latest) = latest
+            && !latest.is_empty()
+            && latest != installed
+        {
+            let mut g = self.resolved.lock().unwrap();
+            match self.download() {
+                Ok(p) => *g = Some(p),
+                Err(e) => eprintln!("yt-dlp update failed: {e:#}"),
+            }
         }
     }
 }
