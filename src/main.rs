@@ -92,7 +92,10 @@ struct State {
     shuffle: bool,
     repeat: Repeat,
     duration: f64,
-    retried: bool,
+    /// Recovery attempts for the current track.
+    retries: u32,
+    /// Position to continue from after recovering from a stream error.
+    resume_at: Option<f64>,
     playing_requested: bool,
 }
 
@@ -835,7 +838,8 @@ impl App {
                 return;
             }
             st.queue_idx = idx;
-            st.retried = false;
+            st.retries = 0;
+            st.resume_at = None;
             st.duration = 0.0;
             st.playing_requested = true;
             st.queue[idx].clone()
@@ -1204,17 +1208,21 @@ impl App {
                     ui.set_duration_text(fmt_time(duration).into());
                 }
                 self.media_update(Some(duration));
+                if let Some(p) = self.state.borrow_mut().resume_at.take() {
+                    self.seek_to(p);
+                }
                 self.set_status("");
             }
             Event::Ended => self.next(false),
             Event::Error(e) => {
                 ui.set_buffering(false);
-                // Expired/forbidden stream links: resolve again once.
+                eprintln!("playback error: {e}");
+                // Stream hiccup or expired link: fetch a fresh link and
+                // continue where we were (not from the start), up to 3 times.
+                let pos = self.player.position();
                 let retry = {
-                    let mut st = self.state.borrow_mut();
-                    let r = !st.retried;
-                    st.retried = true;
-                    r
+                    let st = self.state.borrow();
+                    st.retries < 3
                 };
                 let id = {
                     let st = self.state.borrow();
@@ -1224,9 +1232,14 @@ impl App {
                 };
                 if retry && let Some(id) = id {
                     self.ctx.resolver.invalidate(&id);
-                    let idx = self.state.borrow().queue_idx;
+                    let (idx, retries) = {
+                        let st = self.state.borrow();
+                        (st.queue_idx, st.retries)
+                    };
                     self.play_index(idx);
-                    self.state.borrow_mut().retried = true;
+                    let mut st = self.state.borrow_mut();
+                    st.retries = retries + 1;
+                    st.resume_at = (pos > 1.0).then_some(pos);
                     return;
                 }
                 self.set_status(&format!("Playback error: {e}"));
@@ -1571,7 +1584,8 @@ fn main() -> anyhow::Result<()> {
             shuffle: false,
             repeat: Repeat::Off,
             duration: 0.0,
-            retried: false,
+            retries: 0,
+            resume_at: None,
             playing_requested: false,
         }),
         timer: Timer::default(),
