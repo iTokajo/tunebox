@@ -70,6 +70,8 @@ struct Page {
     /// What to load: a browse id, or a search query when page == 1.
     source: String,
     sections: Vec<Section>,
+    /// Next page token for long personal lists (loaded on scroll).
+    continuation: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,6 +98,9 @@ struct App {
     player: Player,
     state: RefCell<State>,
     timer: Timer,
+    rows: RefCell<Rc<VecModel<RowData>>>,
+    loading_more: std::cell::Cell<bool>,
+    sidebar: RefCell<Vec<Item>>,
 }
 
 thread_local! {
@@ -200,47 +205,146 @@ impl App {
     }
 
     fn render_sections(&self, sections: &[Section]) {
-        let ui = self.ui();
         let tgen = self.ctx.page_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let model: Vec<SectionData> = sections
-            .iter()
-            .map(|s| {
-                let cards = s.items.iter().any(|i| !matches!(i.kind, Kind::Song { .. }));
-                SectionData {
-                    title: s.title.as_str().into(),
-                    cards,
-                    items: ModelRc::new(VecModel::from(
-                        s.items.iter().map(item_data).collect::<Vec<_>>(),
-                    )),
-                }
-            })
-            .collect();
-        ui.set_sections(ModelRc::new(VecModel::from(model)));
-        // Request thumbnails; they patch the model when ready.
+        let model = Rc::new(VecModel::<RowData>::default());
+        self.ui().set_rows(ModelRc::from(model.clone()));
+        *self.rows.borrow_mut() = model;
         for (si, s) in sections.iter().enumerate() {
-            for (ii, it) in s.items.iter().enumerate() {
-                if it.thumb.is_empty() {
+            self.append_section_rows(si, s, 0, tgen);
+        }
+    }
+
+    /// Appends rows for `section.items[from..]` (a header and carousel the
+    /// first time) and requests their thumbnails.
+    fn append_section_rows(&self, si: usize, section: &Section, from: usize, tgen: u64) {
+        let model = self.rows.borrow().clone();
+        let all_browse = section.items.iter().all(|i| !matches!(i.kind, Kind::Song { .. }));
+        let chips = all_browse && section.items.iter().all(|i| i.thumb.is_empty());
+        let empty = || ItemData::default();
+        // (row index, index inside the row's items, url)
+        let mut thumbs: Vec<(usize, Option<usize>, String)> = Vec::new();
+        if from == 0 && !section.title.is_empty() {
+            model.push(RowData {
+                kind: 0,
+                title: section.title.as_str().into(),
+                section: si as i32,
+                ..Default::default()
+            });
+        }
+        if all_browse {
+            if from == 0 {
+                let row = model.row_count();
+                model.push(RowData {
+                    kind: if chips { 3 } else { 1 },
+                    items: ModelRc::new(VecModel::from(
+                        section.items.iter().map(item_data).collect::<Vec<_>>(),
+                    )),
+                    item: empty(),
+                    section: si as i32,
+                    ..Default::default()
+                });
+                for (ii, it) in section.items.iter().enumerate() {
+                    if !it.thumb.is_empty() {
+                        thumbs.push((row, Some(ii), it.thumb.clone()));
+                    }
+                }
+            }
+        } else {
+            for (ii, it) in section.items.iter().enumerate().skip(from) {
+                if !matches!(it.kind, Kind::Song { .. }) {
                     continue;
                 }
-                let ctx = self.ctx.clone();
-                self.ctx.thumbs.request(it.thumb.clone(), move |path| {
-                    with_app(move |app| {
-                        if ctx.page_gen.load(Ordering::Relaxed) != tgen {
-                            return;
-                        }
-                        let Ok(img) = Image::load_from_path(&path) else { return };
-                        let ui = app.ui();
-                        let secs = ui.get_sections();
-                        if let Some(sec) = secs.row_data(si)
-                            && let Some(mut row) = sec.items.row_data(ii)
-                        {
-                            row.thumb = img;
-                            sec.items.set_row_data(ii, row);
-                        }
-                    });
+                let row = model.row_count();
+                model.push(RowData {
+                    kind: 2,
+                    item: item_data(it),
+                    section: si as i32,
+                    index: ii as i32,
+                    ..Default::default()
                 });
+                if !it.thumb.is_empty() {
+                    thumbs.push((row, None, it.thumb.clone()));
+                }
             }
         }
+        for (row, sub, url) in thumbs {
+            let ctx = self.ctx.clone();
+            self.ctx.thumbs.request(url, move |path| {
+                with_app(move |app| {
+                    if ctx.page_gen.load(Ordering::Relaxed) != tgen {
+                        return;
+                    }
+                    let Ok(img) = Image::load_from_path(&path) else { return };
+                    let rows = app.rows.borrow().clone();
+                    let Some(mut r) = rows.row_data(row) else { return };
+                    match sub {
+                        None => {
+                            r.item.thumb = img;
+                            rows.set_row_data(row, r);
+                        }
+                        Some(i) => {
+                            if let Some(mut it) = r.items.row_data(i) {
+                                it.thumb = img;
+                                r.items.set_row_data(i, it);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    /// Loads the next page of the current list when the user nears the end.
+    fn load_more(self: &Rc<Self>) {
+        let (cont, depth, source) = {
+            let st = self.state.borrow();
+            let Some(top) = st.stack.last() else { return };
+            let Some(c) = top.continuation.clone() else { return };
+            (c, st.stack.len(), top.source.clone())
+        };
+        if self.loading_more.replace(true) {
+            return;
+        }
+        self.ui().set_loading(true);
+        let ctx = self.ctx.clone();
+        let tgen = self.ctx.page_gen.load(Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let res = ctx.token().and_then(|t| {
+                let t = t.ok_or_else(|| anyhow::anyhow!("signed out"))?;
+                ctx.api.tv_page(&t, None, Some(&cont))
+            });
+            with_app(move |app| {
+                app.loading_more.set(false);
+                app.ui().set_loading(false);
+                if app.ctx.page_gen.load(Ordering::Relaxed) != tgen {
+                    return;
+                }
+                let (items, next) = match res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        app.set_status(&format!("{e:#}"));
+                        return;
+                    }
+                };
+                let section = {
+                    let mut st = app.state.borrow_mut();
+                    if st.stack.len() != depth {
+                        return;
+                    }
+                    let Some(top) = st.stack.last_mut() else { return };
+                    if top.source != source {
+                        return;
+                    }
+                    top.continuation = next;
+                    let n = top.sections.len();
+                    let Some(sec) = top.sections.last_mut() else { return };
+                    let from = sec.items.len();
+                    sec.items.extend(items);
+                    (n - 1, sec.clone(), from)
+                };
+                app.append_section_rows(section.0, &section.1, section.2, tgen);
+            });
+        });
     }
 
     fn set_status(&self, s: &str) {
@@ -259,9 +363,10 @@ impl App {
         self.set_status("");
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<Vec<Section>> {
+            let result = (|| -> anyhow::Result<(Vec<Section>, Option<String>)> {
                 let api = &ctx.api;
-                Ok(match page.page {
+                let mut next = None;
+                let sections = match page.page {
                     1 => vec![Section {
                         title: String::new(),
                         items: api.search(&page.source)?,
@@ -288,11 +393,12 @@ impl App {
                             title: "Playlists".into(),
                             items: api.library_playlists(&t)?,
                         }];
-                        let mut liked = api.tv_browse(&t, "VLLM", 2)?;
-                        if let Some(s) = liked.first_mut() {
-                            s.title = "Liked music".into();
-                        }
-                        out.extend(liked);
+                        let (items, cont) = api.tv_page(&t, Some("VLLM"), None)?;
+                        next = cont;
+                        out.push(Section {
+                            title: "Liked music".into(),
+                            items,
+                        });
                         out
                     }
                     _ => match page.source.strip_prefix(innertube::TV_PREFIX) {
@@ -300,11 +406,17 @@ impl App {
                             let Some(t) = ctx.token()? else {
                                 anyhow::bail!("Sign in to open this playlist.");
                             };
-                            api.tv_browse(&t, id, 40)?
+                            let (items, cont) = api.tv_page(&t, Some(id), None)?;
+                            next = cont;
+                            vec![Section {
+                                title: String::new(),
+                                items,
+                            }]
                         }
                         None => api.browse(&page.source)?,
                     },
-                })
+                };
+                Ok((sections, next))
             })();
             with_app(move |app| {
                 app.ui().set_loading(false);
@@ -318,12 +430,13 @@ impl App {
                     }
                 }
                 match result {
-                    Ok(sections) => {
+                    Ok((sections, next)) => {
                         if sections.is_empty() {
                             app.set_status("Nothing here.");
                         }
                         if let Some(top) = app.state.borrow_mut().stack.last_mut() {
                             top.sections = sections.clone();
+                            top.continuation = next;
                         }
                         app.render_sections(&sections);
                     }
@@ -345,13 +458,16 @@ impl App {
         let (title, source) = match page {
             0 => ("Home", "FEmusic_home"),
             1 => ("Search", ""),
+            4 => ("Explore", "FEmusic_explore"),
             _ => ("Library", "FEmusic_library_landing"),
         };
+        self.ui().set_sidebar_selected(-1);
         let mut p = Page {
             page,
             title: title.into(),
             source: source.into(),
             sections: vec![],
+            continuation: None,
         };
         if page == 1 {
             // Keep the last search when returning to the Search tab.
@@ -386,6 +502,7 @@ impl App {
                 title: "Search".into(),
                 source: q,
                 sections: vec![],
+                continuation: None,
             },
             false,
         );
@@ -401,7 +518,7 @@ impl App {
         let Some(item) = section.items.get(ii).cloned() else { return };
         match &item.kind {
             Kind::Song { video_id } => {
-                if page_kind >= 2 {
+                if page_kind == 2 || page_kind == 3 {
                     // Library/playlist/album page: queue the whole list from here.
                     let songs: Vec<Item> = section
                         .items
@@ -431,6 +548,7 @@ impl App {
                         title: item.title.clone(),
                         source: browse_id.clone(),
                         sections: vec![],
+                        continuation: None,
                     },
                     true,
                 );
@@ -821,6 +939,39 @@ impl App {
         }
     }
 
+    /// Sidebar: Liked music, then the 10 most recent playlists.
+    fn load_sidebar(self: &Rc<Self>) {
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let items = match ctx.token() {
+                Ok(Some(t)) => ctx.api.library_playlists(&t).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            with_app(move |app| {
+                let items: Vec<Item> = items.into_iter().take(11).collect();
+                let model: Vec<ItemData> = items.iter().map(item_data).collect();
+                app.ui().set_sidebar_playlists(ModelRc::new(VecModel::from(model)));
+                *app.sidebar.borrow_mut() = items;
+            });
+        });
+    }
+
+    fn open_sidebar_playlist(self: &Rc<Self>, i: usize) {
+        let Some(item) = self.sidebar.borrow().get(i).cloned() else { return };
+        let Kind::Browse { browse_id } = item.kind else { return };
+        self.show_page(
+            Page {
+                page: 3,
+                title: item.title.clone(),
+                source: browse_id,
+                sections: vec![],
+                continuation: None,
+            },
+            false,
+        );
+        self.ui().set_sidebar_selected(i as i32);
+    }
+
     /// Fills in name/photo for accounts saved without them.
     fn refresh_account_info(self: &Rc<Self>) {
         let needs = {
@@ -952,6 +1103,7 @@ impl App {
         }
         self.ui().set_signin_step(0);
         self.render_accounts();
+        self.load_sidebar();
         self.navigate(0);
     }
 
@@ -965,6 +1117,7 @@ impl App {
             c.save();
         }
         self.render_accounts();
+        self.load_sidebar();
         let page = self.ui().get_page();
         self.navigate(if page == 3 { 0 } else { page });
     }
@@ -994,7 +1147,20 @@ fn main() -> anyhow::Result<()> {
         .build()
         .into();
 
+    // macOS: draw under a transparent title bar, like most modern Mac apps.
+    #[cfg(target_os = "macos")]
+    {
+        use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
+        slint::BackendSelector::new()
+            .with_winit_window_attributes_hook(|a| {
+                a.with_titlebar_transparent(true)
+                    .with_fullsize_content_view(true)
+                    .with_title_hidden(true)
+            })
+            .select()?;
+    }
     let ui = AppWindow::new()?;
+    ui.set_inline_titlebar(cfg!(target_os = "macos"));
     let ctx = Arc::new(Ctx {
         api: Client::new(agent.clone()),
         resolver: Resolver::new(cfg.ytdlp_path.clone()),
@@ -1033,6 +1199,9 @@ fn main() -> anyhow::Result<()> {
             playing_requested: false,
         }),
         timer: Timer::default(),
+        rows: RefCell::new(Rc::new(VecModel::default())),
+        loading_more: std::cell::Cell::new(false),
+        sidebar: RefCell::new(Vec::new()),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
@@ -1085,6 +1254,12 @@ fn main() -> anyhow::Result<()> {
     cb!(on_add_account, |a| a.add_account());
     cb!(on_remove_account, |a, i| a.remove_account(i as usize));
     cb!(on_save_client, |a| a.save_client());
+    cb!(on_load_more, |a| a.load_more());
+    cb!(on_open_sidebar_playlist, |a, i| a.open_sidebar_playlist(i as usize));
+    cb!(on_drag_window, |a| {
+        use slint::winit_030::WinitWindowAccessor;
+        let _ = a.ui().window().with_winit_window(|w| w.drag_window());
+    });
     cb!(on_start_signin, |a| a.add_account());
     cb!(on_open_device_url, |a| open_url(&a.ui().get_device_url()));
     cb!(on_copy_code, |a| copy_to_clipboard(&a.ui().get_device_code()));
@@ -1095,6 +1270,7 @@ fn main() -> anyhow::Result<()> {
 
     app.render_accounts();
     app.refresh_account_info();
+    app.load_sidebar();
     app.navigate(0);
     // First run: offer sign-in (the user can skip and browse anonymously).
     if app.ctx.config.lock().unwrap().accounts.is_empty() {

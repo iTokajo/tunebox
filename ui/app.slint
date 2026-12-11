@@ -1,4 +1,4 @@
-import { Button, LineEdit, Slider, ScrollView, Switch, Palette, ListView } from "std-widgets.slint";
+import { Button, LineEdit, Slider, ScrollView, Switch, Palette, ListView, AboutSlint } from "std-widgets.slint";
 
 export struct ItemData {
     title: string,
@@ -10,11 +10,14 @@ export struct ItemData {
     playing: bool,
 }
 
-export struct SectionData {
+// One row of the main list. kind: 0 header, 1 card carousel, 2 song, 3 chips
+export struct RowData {
+    kind: int,
     title: string,
-    // true: render as a row of square cards; false: render as a song list
-    cards: bool,
     items: [ItemData],
+    item: ItemData,
+    section: int,
+    index: int,
 }
 
 export struct AccountData {
@@ -71,7 +74,7 @@ component NavButton inherits Rectangle {
     in property <string> icon;
     in property <bool> selected;
     callback clicked;
-    height: 40px;
+    height: 36px;
     border-radius: 8px;
     background: selected ? Theme.raised : ta.has-hover ? Theme.hover : transparent;
     ta := TouchArea { clicked => { root.clicked(); } }
@@ -110,10 +113,11 @@ component SongRow inherits Rectangle {
     HorizontalLayout {
         padding: 6px;
         padding-left: 8px;
-        padding-right: 12px;
+        padding-right: 16px;
         spacing: 12px;
         Thumb { source: item.thumb; size: 48px; }
         VerticalLayout {
+            horizontal-stretch: 1;
             alignment: center;
             spacing: 2px;
             Text {
@@ -125,11 +129,12 @@ component SongRow inherits Rectangle {
             Text { text: item.subtitle; color: Theme.dim; font-size: 12px; overflow: elide; }
         }
         Text {
+            width: 52px;
             text: item.duration;
             color: Theme.dim;
             font-size: 12px;
             vertical-alignment: center;
-            horizontal-stretch: 0;
+            horizontal-alignment: right;
         }
     }
 }
@@ -151,33 +156,58 @@ component Card inherits Rectangle {
     }
 }
 
-component Section inherits VerticalLayout {
-    in property <SectionData> data;
-    in property <int> section-index;
+component Chip inherits Rectangle {
+    in property <string> label;
+    callback clicked;
+    height: 36px;
+    border-radius: 8px;
+    background: ta.has-hover ? Theme.hover : Theme.raised;
+    ta := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 14px;
+        Text { text: label; color: Theme.text; font-size: 13px; vertical-alignment: center; }
+    }
+}
+
+// One row of the virtualised main list.
+component ContentRow inherits Rectangle {
+    in property <RowData> data;
+    in property <length> list-width;
     callback activate(int, int);
-    spacing: 8px;
-    if data.title != "": Text {
+    height: data.kind == 0 ? 52px : data.kind == 1 ? 228px : data.kind == 2 ? 60px : 48px;
+    if data.kind == 0: Text {
+        x: 4px;
+        y: parent.height - self.height - 8px;
         text: data.title;
         color: Theme.text;
         font-size: 20px;
         font-weight: 700;
     }
-    if data.cards: Flickable {
-        height: 220px;
+    if data.kind == 1: Flickable {
         content-width: data.items.length * 168px;
         HorizontalLayout {
             spacing: 8px;
             alignment: start;
             for it[i] in data.items: Card {
                 item: it;
-                clicked => { root.activate(section-index, i); }
+                clicked => { root.activate(data.section, i); }
             }
         }
     }
-    if !data.cards: VerticalLayout {
-        for it[i] in data.items: SongRow {
-            item: it;
-            clicked => { root.activate(section-index, i); }
+    if data.kind == 2: SongRow {
+        item: data.item;
+        clicked => { root.activate(data.section, data.index); }
+    }
+    if data.kind == 3: Flickable {
+        content-width: data.items.length * 150px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            padding-top: 6px;
+            for it[i] in data.items: Chip {
+                label: it.title;
+                clicked => { root.activate(data.section, i); }
+            }
         }
     }
 }
@@ -198,11 +228,13 @@ export global Icons {
     out property <string> shuffle: "M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z";
     out property <string> repeat: "M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z";
     out property <string> close: "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z";
+    out property <string> explore: "M12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19z";
+    out property <string> info: "M11 7h2v2h-2zm0 4h2v6h-2zm1-9C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z";
     out property <string> back: "M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z";
 }
 
 export component AppWindow inherits Window {
-    title: "YT Music";
+    title: "YTMusic Standalone";
     preferred-width: 1100px;
     preferred-height: 720px;
     min-width: 760px;
@@ -210,19 +242,28 @@ export component AppWindow inherits Window {
     background: Theme.bg;
     default-font-size: 14px;
 
+    // macOS: content extends under a transparent title bar.
+    in property <bool> inline-titlebar;
+    property <length> titlebar-height: inline-titlebar ? 30px : 0px;
+    callback drag-window();
+
     // ---- navigation / content ----
-    in-out property <int> page: 0; // 0 home, 1 search, 2 library, 3 browse page
+    in-out property <int> page: 0; // 0 home, 1 search, 2 library, 3 browse page, 4 explore
     in property <string> page-title;
     in property <bool> can-go-back;
-    in property <[SectionData]> sections;
+    in property <[RowData]> rows;
     in property <bool> loading;
     in property <string> status-text;
     in-out property <string> search-text;
+    in property <[ItemData]> sidebar-playlists;
+    in property <int> sidebar-selected: -1;
 
     callback navigate(int);
     callback go-back();
     callback search(string);
     callback activate(int, int);
+    callback load-more();
+    callback open-sidebar-playlist(int);
 
     // ---- player ----
     in property <ItemData> now;
@@ -263,6 +304,7 @@ export component AppWindow inherits Window {
     in property <AccountData> active-account;
     in property <[AccountData]> accounts;
     in-out property <bool> show-accounts;
+    in-out property <bool> show-about;
     callback switch-account(int);
     callback add-account();
     callback remove-account(int);
@@ -280,7 +322,7 @@ export component AppWindow inherits Window {
     callback copy-code();
     callback cancel-signin();
 
-    property <length> sidebar-width: 220px;
+    property <length> sidebar-width: 230px;
 
     VerticalLayout {
         HorizontalLayout {
@@ -291,19 +333,51 @@ export component AppWindow inherits Window {
                 background: Theme.panel;
                 VerticalLayout {
                     padding: 12px;
-                    spacing: 4px;
-                    Text {
-                        text: "YT Music";
-                        color: Theme.text;
-                        font-size: 20px;
-                        font-weight: 800;
-                        height: 48px;
-                        vertical-alignment: center;
+                    padding-top: 12px + titlebar-height;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        height: 44px;
+                        Text {
+                            text: "YT Music";
+                            color: Theme.text;
+                            font-size: 20px;
+                            font-weight: 800;
+                            vertical-alignment: center;
+                        }
+                        IconButton {
+                            icon: Icons.info; size: 28px; tooltip: "About";
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.show-about = true; }
+                        }
                     }
                     NavButton { label: "Home"; icon: Icons.home; selected: page == 0; clicked => { root.navigate(0); } }
+                    NavButton { label: "Explore"; icon: Icons.explore; selected: page == 4; clicked => { root.navigate(4); } }
                     NavButton { label: "Search"; icon: Icons.search; selected: page == 1; clicked => { root.navigate(1); } }
                     NavButton { label: "Library"; icon: Icons.library; selected: page == 2; clicked => { root.navigate(2); } }
-                    Rectangle { vertical-stretch: 1; }
+                    if sidebar-playlists.length > 0: Text {
+                        text: "Playlists";
+                        color: Theme.dim;
+                        font-size: 12px;
+                        height: 32px;
+                        vertical-alignment: bottom;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for pl[i] in sidebar-playlists: Rectangle {
+                            height: 32px;
+                            border-radius: 6px;
+                            background: i == sidebar-selected ? Theme.raised : spta.has-hover ? Theme.hover : transparent;
+                            spta := TouchArea { clicked => { root.open-sidebar-playlist(i); } }
+                            Text {
+                                x: 12px;
+                                width: parent.width - 20px;
+                                text: pl.title;
+                                color: Theme.text;
+                                font-size: 13px;
+                                overflow: elide;
+                            }
+                        }
+                    }
                     // Account switcher
                     Rectangle {
                         height: 56px;
@@ -311,7 +385,7 @@ export component AppWindow inherits Window {
                         background: acc-ta.has-hover ? Theme.hover : Theme.raised;
                         acc-ta := TouchArea {
                             clicked => {
-                                if (root.signed-in) { root.show-accounts = !root.show-accounts; } else { root.add-account(); }
+                                if (root.signed-in) { root.show-accounts = !root.show-accounts; } else { root.start-signin(); }
                             }
                         }
                         HorizontalLayout {
@@ -337,18 +411,19 @@ export component AppWindow inherits Window {
                 background: Theme.bg;
                 VerticalLayout {
                     padding-left: 24px;
-                    padding-right: 24px;
-                    padding-top: 12px;
-                    spacing: 12px;
+                    padding-right: 12px;
+                    padding-top: 12px + titlebar-height;
+                    spacing: 8px;
                     HorizontalLayout {
                         height: 44px;
                         spacing: 8px;
+                        padding-right: 12px;
                         if can-go-back: IconButton {
                             icon: Icons.back; tooltip: "Back";
                             y: (parent.height - self.height) / 2;
                             clicked => { root.go-back(); }
                         }
-                        if page == 1: search-box := LineEdit {
+                        if page == 1: LineEdit {
                             placeholder-text: "Search songs";
                             text <=> root.search-text;
                             accepted(t) => { root.search(t); }
@@ -368,21 +443,23 @@ export component AppWindow inherits Window {
                         color: Theme.dim;
                         wrap: word-wrap;
                     }
-                    ScrollView {
+                    list := ListView {
                         vertical-stretch: 1;
-                        VerticalLayout {
-                            spacing: 24px;
-                            padding-bottom: 24px;
-                            for s[si] in sections: Section {
-                                data: s;
-                                section-index: si;
-                                activate(a, b) => { root.activate(a, b); }
+                        // Ask for the next page when within ~1.5 screens of the end.
+                        changed content-y => {
+                            if (-self.content-y + self.visible-height * 2.5 > self.content-height) {
+                                root.load-more();
                             }
+                        }
+                        for r in rows: ContentRow {
+                            data: r;
+                            width: list.visible-width - 12px;
+                            activate(a, b) => { root.activate(a, b); }
                         }
                     }
                 }
                 if loading: Rectangle {
-                    x: parent.width - 120px; y: 16px; width: 96px; height: 28px;
+                    x: parent.width - 120px; y: 16px + titlebar-height; width: 96px; height: 28px;
                     border-radius: 14px; background: Theme.raised;
                     Text { text: "Loading…"; color: Theme.dim; font-size: 12px; }
                 }
@@ -394,6 +471,7 @@ export component AppWindow inherits Window {
                 background: Theme.panel;
                 VerticalLayout {
                     padding: 12px;
+                    padding-top: 12px + titlebar-height;
                     spacing: 8px;
                     HorizontalLayout {
                         Text { text: "Up next"; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; }
@@ -466,7 +544,7 @@ export component AppWindow inherits Window {
                         IconButton { icon: Icons.next; size: 40px; tooltip: "Next"; y: (parent.height - self.height) / 2; clicked => { root.next(); } }
                         IconButton { icon: Icons.repeat; size: 36px; active: repeat-mode > 0; tooltip: repeat-mode == 2 ? "Repeat one" : "Repeat"; y: (parent.height - self.height) / 2; clicked => { root.cycle-repeat(); } }
                         Text {
-                            text: buffering ? "Buffering…" : position-text + " / " + duration-text;
+                            text: buffering ? "Buffering…" : has-track ? position-text + " / " + duration-text : "";
                             color: Theme.dim; font-size: 12px; vertical-alignment: center; min-width: 96px;
                         }
                     }
@@ -485,6 +563,42 @@ export component AppWindow inherits Window {
                         IconButton { icon: Icons.eq; active: show-eq; tooltip: "Equalizer"; y: (parent.height - self.height) / 2; clicked => { root.show-eq = !root.show-eq; } }
                         IconButton { icon: Icons.queue; active: show-queue; tooltip: "Queue"; y: (parent.height - self.height) / 2; clicked => { root.show-queue = !root.show-queue; } }
                     }
+                }
+            }
+        }
+    }
+
+    // Draggable strip under the transparent macOS title bar (traffic lights sit on the left).
+    if inline-titlebar: TouchArea {
+        x: 80px;
+        y: 0;
+        width: parent.width - 80px;
+        height: titlebar-height;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.drag-window();
+            }
+        }
+    }
+
+    if show-about: Rectangle {
+        background: #000a;
+        TouchArea { clicked => { root.show-about = false; } }
+        Rectangle {
+            width: 420px;
+            height: 330px;
+            border-radius: 16px;
+            background: Theme.raised;
+            TouchArea {}
+            VerticalLayout {
+                padding: 24px;
+                spacing: 10px;
+                Text { text: "YTMusic Standalone"; color: Theme.text; font-size: 20px; font-weight: 800; }
+                Text { text: "A lightweight, audio-only desktop player. Not affiliated with Google or YouTube."; color: Theme.dim; wrap: word-wrap; }
+                AboutSlint { height: 140px; }
+                HorizontalLayout {
+                    alignment: end;
+                    Button { text: "Close"; clicked => { root.show-about = false; } }
                 }
             }
         }

@@ -176,27 +176,36 @@ impl Client {
 
     /// Public YouTube Music pages: home, albums, artists, public playlists.
     pub fn browse(&self, browse_id: &str) -> Result<Vec<Section>> {
-        let v = self.post(Api::Music, "browse", None, json!({ "browseId": browse_id }))?;
+        let mut body = json!({});
+        match browse_id.split_once('?') {
+            Some((id, params)) => {
+                body["browseId"] = json!(id);
+                body["params"] = json!(params);
+            }
+            None => body["browseId"] = json!(browse_id),
+        }
+        let v = self.post(Api::Music, "browse", None, body)?;
         Ok(collect_sections(&v))
     }
 
-    /// A personal page (playlist, liked music) through the TV API, following
-    /// continuations up to `max_pages`. All songs end up in one section.
-    pub fn tv_browse(&self, token: &str, browse_id: &str, max_pages: usize) -> Result<Vec<Section>> {
-        let mut v = self.post(Api::Tv, "browse", Some(token), json!({ "browseId": browse_id }))?;
+    /// One page of a personal list (playlist, liked music) through the TV
+    /// API. Pass a browse id for the first page or a continuation token for
+    /// the next; returns the items and the next continuation, if any.
+    pub fn tv_page(
+        &self,
+        token: &str,
+        browse_id: Option<&str>,
+        continuation: Option<&str>,
+    ) -> Result<(Vec<Item>, Option<String>)> {
+        let body = match (browse_id, continuation) {
+            (_, Some(c)) => json!({ "continuation": c }),
+            (Some(b), None) => json!({ "browseId": b }),
+            (None, None) => bail!("nothing to load"),
+        };
+        let v = self.post(Api::Tv, "browse", Some(token), body)?;
         let mut items = Vec::new();
-        for page in 0..max_pages {
-            collect_tiles(&v, &mut items);
-            let Some(next) = continuation(&v) else { break };
-            if page + 1 == max_pages {
-                break;
-            }
-            v = self.post(Api::Tv, "browse", Some(token), json!({ "continuation": next }))?;
-        }
-        Ok(vec![Section {
-            title: String::new(),
-            items,
-        }])
+        collect_tiles(&v, &mut items);
+        Ok((items, continuation_of(&v)))
     }
 
     /// The signed-in user's playlists (first card: Liked music).
@@ -274,7 +283,7 @@ impl Client {
     }
 }
 
-fn continuation(v: &Value) -> Option<String> {
+fn continuation_of(v: &Value) -> Option<String> {
     let mut found = None;
     walk(v, &mut |k, r| {
         if found.is_none() && k == "nextContinuationData" {
@@ -444,11 +453,14 @@ fn endpoint_kind(ep: &Value) -> Option<Kind> {
             playlist_id: p.to_string(),
         });
     }
-    ep["browseEndpoint"]["browseId"]
-        .as_str()
-        .map(|b| Kind::Browse {
-            browse_id: b.to_string(),
-        })
+    let b = &ep["browseEndpoint"];
+    let id = b["browseId"].as_str()?;
+    // Moods/genres pages need their params; ordinary pages don't.
+    let browse_id = match b["params"].as_str() {
+        Some(p) if id.starts_with("FEmusic_") => format!("{id}?{p}"),
+        _ => id.to_string(),
+    };
+    Some(Kind::Browse { browse_id })
 }
 
 fn parse_list_item(r: &Value) -> Option<Item> {
@@ -533,6 +545,18 @@ fn collect_items(v: &Value, out: &mut Vec<Item>) {
         }
         "musicTwoRowItemRenderer" => {
             out.extend(parse_two_row(r));
+            false
+        }
+        "musicNavigationButtonRenderer" => {
+            if let Some(kind) = r.get("clickCommand").and_then(endpoint_kind) {
+                out.push(Item {
+                    kind,
+                    title: text(&r["buttonText"]),
+                    subtitle: String::new(),
+                    duration: String::new(),
+                    thumb: String::new(),
+                });
+            }
             false
         }
         _ => true,
