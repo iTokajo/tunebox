@@ -370,8 +370,11 @@ impl App {
         if grid {
             if from == 0 {
                 let row = model.row_count();
+                // Balanced: 4 columns, as many rows as needed up to 5.
+                let rows = section.items.len().div_ceil(4).clamp(1, 5);
                 model.push(RowData {
                     kind: 4,
+                    index: rows as i32,
                     title: section.title.as_str().into(),
                     items: ModelRc::new(VecModel::from(
                         section.items.iter().map(item_data).collect::<Vec<_>>(),

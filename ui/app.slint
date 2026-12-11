@@ -175,7 +175,7 @@ component ContentRow inherits Rectangle {
     in property <RowData> data;
     in property <length> list-width;
     callback activate(int, int);
-    height: data.kind == 0 ? 52px : data.kind == 1 ? 228px : data.kind == 2 ? 60px : data.kind == 4 ? 352px : 48px;
+    height: data.kind == 0 ? 52px : data.kind == 1 ? 228px : data.kind == 2 ? 60px : data.kind == 4 ? 52px + data.index * 60px : 48px;
     if data.kind == 0: Text {
         x: 4px;
         y: parent.height - self.height - 8px;
@@ -200,7 +200,11 @@ component ContentRow inherits Rectangle {
         clicked => { root.activate(data.section, data.index); }
     }
     if data.kind == 4: Rectangle {
-        property <int> per-page: 20;
+        width: parent.width;
+        height: parent.height;
+        // data.index = rows per page (1..5), filled column by column.
+        property <int> rows: max(1, data.index);
+        property <int> per-page: rows * 4;
         property <int> pages: max(1, ceil(data.items.length / per-page));
         property <int> pg: 0;
         property <length> cw: (self.width - 3 * 8px) / 4;
@@ -232,8 +236,8 @@ component ContentRow inherits Rectangle {
         for it[i] in data.items: SongRow {
             // Column-major like YouTube Music: 5 rows, then the next column.
             visible: floor(i / per-page) == pg;
-            x: floor(mod(i, per-page) / 5) * (cw + 8px);
-            y: 52px + mod(i, 5) * 60px;
+            x: floor(mod(i, per-page) / rows) * (cw + 8px);
+            y: 52px + mod(i, rows) * 60px;
             width: cw;
             item: it;
             compact: true;

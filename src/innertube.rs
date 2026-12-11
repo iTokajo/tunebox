@@ -326,7 +326,15 @@ fn continuation_of(v: &Value) -> Option<String> {
 fn parse_tile(r: &Value) -> Option<Item> {
     let cmd = &r["onSelectCommand"];
     let content = r["contentType"].as_str().unwrap_or_default();
-    let kind = if let Some(v) = cmd["watchEndpoint"]["videoId"].as_str() {
+    let kind = if content == "TILE_CONTENT_TYPE_PLAYLIST"
+        && let Some(pl) = cmd["watchEndpoint"]["playlistId"].as_str()
+    {
+        // Mixes: start playing the mix.
+        Kind::Watch {
+            video_id: cmd["watchEndpoint"]["videoId"].as_str().unwrap_or_default().to_string(),
+            playlist_id: pl.to_string(),
+        }
+    } else if let Some(v) = cmd["watchEndpoint"]["videoId"].as_str() {
         Kind::Song {
             video_id: v.to_string(),
         }
