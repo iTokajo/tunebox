@@ -260,15 +260,50 @@ impl App {
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<Vec<Section>> {
-                let token = ctx.token()?;
-                let t = token.as_deref();
+                let api = &ctx.api;
                 Ok(match page.page {
                     1 => vec![Section {
                         title: String::new(),
-                        items: ctx.api.search(t, &page.source)?,
+                        items: api.search(&page.source)?,
                     }],
-                    2 if t.is_none() => anyhow::bail!("Sign in to see your library."),
-                    _ => ctx.api.browse(t, &page.source)?,
+                    0 => {
+                        // Personal shelf first (if signed in), then the public music home.
+                        let mut out = Vec::new();
+                        match ctx.token() {
+                            Ok(Some(t)) => out.push(Section {
+                                title: "Your playlists".into(),
+                                items: api.library_playlists(&t)?,
+                            }),
+                            Ok(None) => {}
+                            Err(e) => return Err(e),
+                        }
+                        out.extend(api.browse(&page.source)?);
+                        out
+                    }
+                    2 => {
+                        let Some(t) = ctx.token()? else {
+                            anyhow::bail!("Sign in to see your library.");
+                        };
+                        let mut out = vec![Section {
+                            title: "Playlists".into(),
+                            items: api.library_playlists(&t)?,
+                        }];
+                        let mut liked = api.tv_browse(&t, "VLLM", 2)?;
+                        if let Some(s) = liked.first_mut() {
+                            s.title = "Liked music".into();
+                        }
+                        out.extend(liked);
+                        out
+                    }
+                    _ => match page.source.strip_prefix(innertube::TV_PREFIX) {
+                        Some(id) => {
+                            let Some(t) = ctx.token()? else {
+                                anyhow::bail!("Sign in to open this playlist.");
+                            };
+                            api.tv_browse(&t, id, 40)?
+                        }
+                        None => api.browse(&page.source)?,
+                    },
                 })
             })();
             with_app(move |app| {
@@ -366,8 +401,8 @@ impl App {
         let Some(item) = section.items.get(ii).cloned() else { return };
         match &item.kind {
             Kind::Song { video_id } => {
-                if page_kind == 3 {
-                    // Playlist/album page: queue the whole list from here.
+                if page_kind >= 2 {
+                    // Library/playlist/album page: queue the whole list from here.
                     let songs: Vec<Item> = section
                         .items
                         .iter()
@@ -409,9 +444,7 @@ impl App {
         let ctx = self.ctx.clone();
         let tgen = self.ctx.track_gen.load(Ordering::Relaxed);
         std::thread::spawn(move || {
-            let res = ctx
-                .token()
-                .and_then(|t| ctx.api.radio(t.as_deref(), &video_id, playlist.as_deref()));
+            let res = ctx.api.radio(&video_id, playlist.as_deref());
             with_app(move |app| match res {
                 Ok(items) => {
                     if append {
@@ -788,6 +821,33 @@ impl App {
         }
     }
 
+    /// Fills in name/photo for accounts saved without them.
+    fn refresh_account_info(self: &Rc<Self>) {
+        let needs = {
+            let c = self.ctx.config.lock().unwrap();
+            c.active().is_some_and(|a| a.photo_url.is_empty())
+        };
+        if !needs {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let Ok(Some(token)) = ctx.token() else { return };
+            let Ok(info) = ctx.api.account_info(&token) else { return };
+            {
+                let mut c = ctx.config.lock().unwrap();
+                let i = c.active_account;
+                if let Some(a) = c.accounts.get_mut(i) {
+                    a.name = info.name;
+                    a.byline = info.handle;
+                    a.photo_url = info.photo;
+                }
+                c.save();
+            }
+            with_app(|app| app.render_accounts());
+        });
+    }
+
     fn add_account(self: &Rc<Self>) {
         let ui = self.ui();
         ui.set_signin_error("".into());
@@ -1034,6 +1094,7 @@ fn main() -> anyhow::Result<()> {
     });
 
     app.render_accounts();
+    app.refresh_account_info();
     app.navigate(0);
     // First run: offer sign-in (the user can skip and browse anonymously).
     if app.ctx.config.lock().unwrap().accounts.is_empty() {

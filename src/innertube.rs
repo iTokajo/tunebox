@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const BASE: &str = "https://music.youtube.com/youtubei/v1/";
+const TV_BASE: &str = "https://www.youtube.com/youtubei/v1/";
+const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 /// Search filter: songs only.
 const SONGS_FILTER: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
@@ -86,6 +88,23 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Api {
+    /// music.youtube.com, WEB_REMIX client, anonymous.
+    Music,
+    /// www.youtube.com, TVHTML5 client. Google only accepts tokens from
+    /// third-party OAuth clients with the TV client, so everything personal
+    /// (library, liked songs, playlists, account) goes through here.
+    Tv,
+}
+
+fn tv_client_version() -> String {
+    client_version().replacen("1.", "7.", 1).replace(".01.00", ".19.00")
+}
+
+/// Prefix for browse ids that must be opened through the TV API.
+pub const TV_PREFIX: &str = "tv:";
+
 impl Client {
     pub fn new(agent: ureq::Agent) -> Self {
         Self {
@@ -94,24 +113,28 @@ impl Client {
         }
     }
 
-    fn post(&self, endpoint: &str, token: Option<&str>, mut body: Value) -> Result<Value> {
-        body["context"] = json!({
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": client_version(),
-                "hl": self.hl,
-            },
-            "user": {}
-        });
+    fn post(&self, api: Api, endpoint: &str, token: Option<&str>, mut body: Value) -> Result<Value> {
+        let (base, client) = match api {
+            Api::Music => (
+                BASE,
+                json!({ "clientName": "WEB_REMIX", "clientVersion": client_version(), "hl": self.hl }),
+            ),
+            Api::Tv => (
+                TV_BASE,
+                json!({ "clientName": "TVHTML5", "clientVersion": tv_client_version(), "hl": self.hl }),
+            ),
+        };
+        body["context"] = json!({ "client": client, "user": {} });
+        let origin = if api == Api::Music { "https://music.youtube.com" } else { "https://www.youtube.com" };
         let mut req = self
             .agent
-            .post(format!("{BASE}{endpoint}?prettyPrint=false"))
+            .post(format!("{base}{endpoint}?prettyPrint=false"))
             .header("Content-Type", "application/json")
-            .header("Origin", "https://music.youtube.com")
-            .header("Referer", "https://music.youtube.com/")
-            .header("User-Agent", UA)
-            .header("X-Origin", "https://music.youtube.com");
-        if let Some(t) = token {
+            .header("Origin", origin)
+            .header("User-Agent", if api == Api::Music { UA } else { TV_UA });
+        if api == Api::Tv
+            && let Some(t) = token
+        {
             req = req
                 .header("Authorization", &format!("Bearer {t}"))
                 .header("X-Goog-Request-Time", &crate::auth::now().to_string());
@@ -126,23 +149,24 @@ impl Client {
         let text = resp
             .body_mut()
             .with_config()
-            .limit(16 << 20)
+            .limit(32 << 20)
             .read_to_string()?;
         if !status.is_success() {
+            eprintln!("{endpoint} -> {status}: {}", text.chars().take(2000).collect::<String>());
             let msg = serde_json::from_str::<Value>(&text)
                 .ok()
                 .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
                 .unwrap_or_else(|| text.chars().take(200).collect());
-            eprintln!("{endpoint} -> {status}: {}", text.chars().take(2000).collect::<String>());
-            bail!("YouTube Music returned {status}: {msg}");
+            bail!("YouTube returned {status}: {msg}");
         }
-        serde_json::from_str(&text).context("invalid JSON from YouTube Music")
+        serde_json::from_str(&text).context("invalid JSON from YouTube")
     }
 
-    pub fn search(&self, token: Option<&str>, query: &str) -> Result<Vec<Item>> {
+    pub fn search(&self, query: &str) -> Result<Vec<Item>> {
         let v = self.post(
+            Api::Music,
             "search",
-            token,
+            None,
             json!({ "query": query, "params": SONGS_FILTER }),
         )?;
         let mut out = Vec::new();
@@ -150,19 +174,60 @@ impl Client {
         Ok(out)
     }
 
-    /// Home feed, or any browse page (library, playlist, album, artist).
-    pub fn browse(&self, token: Option<&str>, browse_id: &str) -> Result<Vec<Section>> {
-        let v = self.post("browse", token, json!({ "browseId": browse_id }))?;
+    /// Public YouTube Music pages: home, albums, artists, public playlists.
+    pub fn browse(&self, browse_id: &str) -> Result<Vec<Section>> {
+        let v = self.post(Api::Music, "browse", None, json!({ "browseId": browse_id }))?;
         Ok(collect_sections(&v))
     }
 
-    /// Radio / up-next queue for a song.
-    pub fn radio(
-        &self,
-        token: Option<&str>,
-        video_id: &str,
-        playlist_id: Option<&str>,
-    ) -> Result<Vec<Item>> {
+    /// A personal page (playlist, liked music) through the TV API, following
+    /// continuations up to `max_pages`. All songs end up in one section.
+    pub fn tv_browse(&self, token: &str, browse_id: &str, max_pages: usize) -> Result<Vec<Section>> {
+        let mut v = self.post(Api::Tv, "browse", Some(token), json!({ "browseId": browse_id }))?;
+        let mut items = Vec::new();
+        for page in 0..max_pages {
+            collect_tiles(&v, &mut items);
+            let Some(next) = continuation(&v) else { break };
+            if page + 1 == max_pages {
+                break;
+            }
+            v = self.post(Api::Tv, "browse", Some(token), json!({ "continuation": next }))?;
+        }
+        Ok(vec![Section {
+            title: String::new(),
+            items,
+        }])
+    }
+
+    /// The signed-in user's playlists (first card: Liked music).
+    pub fn library_playlists(&self, token: &str) -> Result<Vec<Item>> {
+        let v = self.post(Api::Tv, "browse", Some(token), json!({ "browseId": "FElibrary" }))?;
+        let mut tiles = Vec::new();
+        collect_tiles(&v, &mut tiles);
+        let mut out = vec![Item {
+            kind: Kind::Browse {
+                browse_id: format!("{TV_PREFIX}VLLM"),
+            },
+            title: "Liked music".into(),
+            subtitle: "Auto playlist".into(),
+            duration: String::new(),
+            thumb: String::new(),
+        }];
+        let mut seen = std::collections::HashSet::new();
+        for it in tiles {
+            if let Kind::Browse { browse_id } = &it.kind
+                && browse_id.starts_with(&format!("{TV_PREFIX}VL"))
+                && browse_id != &format!("{TV_PREFIX}VLLL") // "Liked videos" is not music
+                && seen.insert(browse_id.clone())
+            {
+                out.push(it);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Radio / up-next queue for a song (or a mix when `video_id` is empty).
+    pub fn radio(&self, video_id: &str, playlist_id: Option<&str>) -> Result<Vec<Item>> {
         let pl = playlist_id
             .map(str::to_string)
             .unwrap_or_else(|| format!("RDAMVM{video_id}"));
@@ -175,7 +240,7 @@ impl Client {
         if !video_id.is_empty() {
             body["videoId"] = json!(video_id);
         }
-        let v = self.post("next", token, body)?;
+        let v = self.post(Api::Music, "next", None, body)?;
         let mut out = Vec::new();
         walk(&v, &mut |k, r| {
             if k == "playlistPanelVideoRenderer" {
@@ -190,21 +255,102 @@ impl Client {
     }
 
     pub fn account_info(&self, token: &str) -> Result<AccountInfo> {
-        let v = self.post("account/account_menu", Some(token), json!({}))?;
+        let v = self.post(Api::Tv, "account/accounts_list", Some(token), json!({}))?;
         let mut info = None;
         walk(&v, &mut |k, r| {
-            if k == "activeAccountHeaderRenderer" {
-                info = Some(AccountInfo {
-                    name: text(&r["accountName"]),
-                    handle: text(&r["channelHandle"]),
-                    photo: best_thumb(&r["accountPhoto"]["thumbnails"], 88),
-                });
+            if k == "accountItem" {
+                if info.is_none() || r["isSelected"].as_bool() == Some(true) {
+                    info = Some(AccountInfo {
+                        name: text(&r["accountName"]),
+                        handle: text(&r["channelHandle"]),
+                        photo: best_thumb(&r["accountPhoto"]["thumbnails"], 88),
+                    });
+                }
                 return false;
             }
             true
         });
-        info.context("account menu did not include the signed-in account")
+        info.context("Google did not return the signed-in account")
     }
+}
+
+fn continuation(v: &Value) -> Option<String> {
+    let mut found = None;
+    walk(v, &mut |k, r| {
+        if found.is_none() && k == "nextContinuationData" {
+            found = r["continuation"].as_str().map(str::to_string);
+        }
+        found.is_none()
+    });
+    found
+}
+
+/// TV tiles: songs/videos and playlists. Shorts and channels are skipped.
+fn parse_tile(r: &Value) -> Option<Item> {
+    let cmd = &r["onSelectCommand"];
+    let content = r["contentType"].as_str().unwrap_or_default();
+    let kind = if let Some(v) = cmd["watchEndpoint"]["videoId"].as_str() {
+        Kind::Song {
+            video_id: v.to_string(),
+        }
+    } else if content == "TILE_CONTENT_TYPE_PLAYLIST"
+        && let Some(b) = cmd["browseEndpoint"]["browseId"].as_str()
+    {
+        Kind::Browse {
+            browse_id: format!("{TV_PREFIX}{b}"),
+        }
+    } else {
+        return None;
+    };
+    let meta = &r["metadata"]["tileMetadataRenderer"];
+    let mut lines = Vec::new();
+    if let Some(ls) = meta["lines"].as_array() {
+        for l in ls {
+            if let Some(items) = l["lineRenderer"]["items"].as_array() {
+                for it in items {
+                    let t = text(&it["lineItemRenderer"]["text"]);
+                    let t = t.trim();
+                    if !t.is_empty() && t != "•" {
+                        lines.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    // "Song • 342K views" → "Song"; drop view counts.
+    let subtitle = lines
+        .join(" • ")
+        .split(" • ")
+        .filter(|p| !p.ends_with("views") && !p.ends_with("view") && !p.ends_with("ago"))
+        .collect::<Vec<_>>()
+        .join(" • ");
+    let header = &r["header"]["tileHeaderRenderer"];
+    let mut duration = String::new();
+    if let Some(ovs) = header["thumbnailOverlays"].as_array() {
+        for o in ovs {
+            let t = text(&o["thumbnailOverlayTimeStatusRenderer"]["text"]);
+            if !t.is_empty() {
+                duration = t;
+            }
+        }
+    }
+    Some(Item {
+        kind,
+        title: text(&meta["title"]),
+        subtitle,
+        duration,
+        thumb: best_thumb(&header["thumbnail"]["thumbnails"], 120),
+    })
+}
+
+fn collect_tiles(v: &Value, out: &mut Vec<Item>) {
+    walk(v, &mut |k, r| {
+        if k == "tileRenderer" {
+            out.extend(parse_tile(r));
+            return false;
+        }
+        true
+    });
 }
 
 /// Depth-first walk calling `f(key, value)` for every object member; if `f`
