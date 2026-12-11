@@ -1,7 +1,7 @@
 //! Audio engine: one decoder thread (HTTP → symphonia → rubato → ring) and a
 //! cpal output callback (ring → EQ → volume → device).
 
-use crate::eq::{EqParams, Equalizer};
+use crate::eq::{EqParams, Equalizer, Limiter};
 use crate::ring::Ring;
 use crate::stream::HttpStream;
 use anyhow::{Context, Result, anyhow};
@@ -151,6 +151,7 @@ where
 {
     let channels = config.channels as usize;
     let mut eq = Equalizer::new(eq, config.sample_rate, channels);
+    let mut limiter = Limiter::new(config.sample_rate, channels);
     let mut scratch: Vec<f32> = Vec::with_capacity(16384);
     let stream = device.build_output_stream(
         config,
@@ -173,6 +174,7 @@ where
                 for s in &mut scratch[..got] {
                     *s *= vol;
                 }
+                limiter.process(&mut scratch[..got]);
             }
             for (o, s) in out.iter_mut().zip(&scratch) {
                 *o = T::from_sample(*s);

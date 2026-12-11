@@ -163,8 +163,7 @@ impl Equalizer {
                     s.z2 = k.b2 * x - k.a2 * y;
                     x = y;
                 }
-                // Soft clip only when boosting could push us over full scale.
-                *sample = if x.abs() > 0.95 { x.tanh() } else { x };
+                *sample = x;
             }
         }
     }
@@ -173,6 +172,54 @@ impl Equalizer {
         for st in &mut self.state {
             *st = [State::default(); 10];
         }
+    }
+}
+
+/// Peak limiter run on the final output (after EQ and volume). Instant
+/// attack, ~150 ms release, so EQ boosts never hard-clip. A smooth soft
+/// knee catches anything the limiter lets through.
+pub struct Limiter {
+    gain: f32,
+    release: f32,
+    channels: usize,
+}
+
+const LIMIT: f32 = 0.89; // about -1 dBFS
+
+impl Limiter {
+    pub fn new(rate: u32, channels: usize) -> Self {
+        Self {
+            gain: 1.0,
+            release: (-1.0 / (0.15 * rate as f32)).exp(),
+            channels: channels.max(1),
+        }
+    }
+
+    pub fn process(&mut self, buf: &mut [f32]) {
+        for frame in buf.chunks_mut(self.channels) {
+            let peak = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
+            let target = if peak * self.gain > LIMIT { LIMIT / peak } else { 1.0 };
+            self.gain = if target < self.gain {
+                target
+            } else {
+                target + (self.gain - target) * self.release
+            };
+            for s in frame.iter_mut() {
+                *s = soft_clip(*s * self.gain);
+            }
+        }
+    }
+}
+
+/// Linear up to 0.9, then smoothly approaches 1.0 (continuous slope).
+fn soft_clip(x: f32) -> f32 {
+    const K: f32 = 0.9;
+    let a = x.abs();
+    if a <= K {
+        x
+    } else {
+        let y = K + (1.0 - K) * ((a - K) / (1.0 - K)).tanh();
+        y.copysign(x)
     }
 }
 
@@ -188,6 +235,25 @@ mod tests {
         (0..n)
             .map(|i| 0.25 * (2.0 * std::f32::consts::PI * freq * i as f32 / rate).sin())
             .collect()
+    }
+
+    #[test]
+    fn limiter_keeps_peaks_below_full_scale() {
+        let mut l = Limiter::new(48_000, 1);
+        let mut buf = tone(100.0, 48_000.0, 4800);
+        for s in &mut buf {
+            *s *= 8.0; // +18 dB, would clip hard
+        }
+        l.process(&mut buf);
+        assert!(buf.iter().all(|s| s.abs() <= 1.0));
+        assert!(buf.iter().any(|s| s.abs() > 0.5));
+    }
+
+    #[test]
+    fn soft_clip_is_continuous() {
+        let below = soft_clip(0.8999);
+        let above = soft_clip(0.9001);
+        assert!((above - below).abs() < 0.001);
     }
 
     #[test]
