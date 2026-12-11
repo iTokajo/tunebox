@@ -26,6 +26,23 @@ pub struct HistoryEntry {
     pub subtitle: String,
     pub thumb: String,
     pub duration: String,
+    /// Unix times this song was played (last 60 days).
+    #[serde(default)]
+    pub plays: Vec<u64>,
+}
+
+impl HistoryEntry {
+    /// "Listen again" score: plays weighted by recency (half-life 7 days),
+    /// so songs played often lately rank above one-off recent plays.
+    pub fn score(&self, now: u64) -> f64 {
+        self.plays
+            .iter()
+            .map(|t| {
+                let days = now.saturating_sub(*t) as f64 / 86_400.0;
+                0.5f64.powf(days / 7.0)
+            })
+            .sum()
+    }
 }
 
 impl Default for Config {

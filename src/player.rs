@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType, WindowFunction};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +22,9 @@ use symphonia::core::units::Time;
 
 /// Commands from the UI.
 pub enum Command {
-    Load { url: String, start_paused: bool },
+    /// `append`: queue the new track right after what is still buffered
+    /// (gapless auto-advance) instead of cutting the current audio.
+    Load { url: String, start_paused: bool, append: bool },
     Play,
     Pause,
     Stop,
@@ -43,8 +45,9 @@ struct Shared {
     paused: AtomicBool,
     volume: AtomicU32,
     flush: AtomicBool,
-    /// Frames the device has played since the last seek/load.
-    played: AtomicU64,
+    /// Frames the device has played since the last seek/load (negative while
+    /// the previous track's tail is still playing after a gapless load).
+    played: AtomicI64,
     /// Position (ms) at the last seek/load.
     base_ms: AtomicU64,
     out_rate: u32,
@@ -71,11 +74,11 @@ impl Player {
         let out_channels = config.channels as usize;
 
         let shared = Arc::new(Shared {
-            ring: Ring::new(out_rate as usize * out_channels), // ~1 s
+            ring: Ring::new(out_rate as usize * out_channels * 2), // ~2 s
             paused: AtomicBool::new(true),
             volume: AtomicU32::new(0.8f32.to_bits()),
             flush: AtomicBool::new(false),
-            played: AtomicU64::new(0),
+            played: AtomicI64::new(0),
             base_ms: AtomicU64::new(0),
             out_rate,
             out_channels,
@@ -114,7 +117,7 @@ impl Player {
     /// Current playback position in seconds.
     pub fn position(&self) -> f64 {
         let base = self.shared.base_ms.load(Ordering::Relaxed) as f64 / 1000.0;
-        let played = self.shared.played.load(Ordering::Relaxed) as f64;
+        let played = self.shared.played.load(Ordering::Relaxed).max(0) as f64;
         base + played / self.shared.out_rate as f64
     }
 }
@@ -163,7 +166,7 @@ where
                 let got = shared.ring.pop(&mut scratch);
                 shared
                     .played
-                    .fetch_add((got / channels) as u64, Ordering::Relaxed);
+                    .fetch_add((got / channels) as i64, Ordering::Relaxed);
                 eq.process(&mut scratch[..got]);
                 let vol = f32::from_bits(shared.volume.load(Ordering::Relaxed));
                 let vol = vol * vol; // perceptual curve
@@ -438,16 +441,22 @@ fn decoder_thread(
         };
         if let Some(cmd) = cmd {
             match cmd {
-                Command::Load { url, start_paused } => {
+                Command::Load { url, start_paused, append } => {
                     track = None;
-                    shared.paused.store(true, Ordering::Relaxed);
-                    flush(&shared);
-                    shared.base_ms.store(0, Ordering::Relaxed);
+                    let gapless = append && shared.ring.len() > 0;
+                    if !gapless {
+                        shared.paused.store(true, Ordering::Relaxed);
+                        flush(&shared);
+                    }
                     match open_track(&agent, url, shared.out_rate) {
                         Ok((t, duration)) => {
                             let _ = t.in_rate;
                             track = Some(t);
                             ended = false;
+                            shared.base_ms.store(0, Ordering::Relaxed);
+                            // Position starts counting once the old tail has played.
+                            let tail = (shared.ring.len() / shared.out_channels) as i64;
+                            shared.played.store(-tail, Ordering::Relaxed);
                             shared.paused.store(start_paused, Ordering::Relaxed);
                             events(Event::Started { duration });
                         }
@@ -495,15 +504,15 @@ fn decoder_thread(
         match t.decode_next(shared.out_channels) {
             Ok(true) => {}
             Ok(false) => {
-                // Push the tail, then wait for the device to drain it.
+                // Push the tail and report the end right away: the ring still
+                // holds ~2 s of audio, enough to open the next track gaplessly.
                 let tail = &t.ready[t.ready_pos..];
                 let mut off = 0;
                 while off < tail.len() {
                     off += shared.ring.push(&tail[off..]);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                while shared.ring.len() > 0 && !shared.paused.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(20));
+                    if off < tail.len() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
                 ended = true;
                 events(Event::Ended);

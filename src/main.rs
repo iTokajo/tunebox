@@ -8,8 +8,10 @@ mod media;
 mod player;
 mod resolver;
 mod ring;
+mod sha256;
 mod stream;
 mod thumbs;
+mod ytdlp;
 
 use auth::Account;
 use config::Config;
@@ -126,11 +128,15 @@ fn with_app(f: impl FnOnce(&Rc<App>) + Send + 'static) {
 /// New releases, your playlists, then the public music home.
 fn home_sections(ctx: &Ctx, home_id: &str) -> anyhow::Result<Vec<Section>> {
     let token = ctx.token()?;
-    let history: Vec<Item> = ctx
-        .config
-        .lock()
-        .unwrap()
-        .history
+    // Listen again: songs played most often lately (recency-weighted).
+    let mut ranked = ctx.config.lock().unwrap().history.clone();
+    let now = auth::now();
+    ranked.sort_by(|a, b| b.score(now).total_cmp(&a.score(now)));
+    let last_played = ranked
+        .iter()
+        .max_by_key(|h| h.plays.last().copied().unwrap_or(0))
+        .map(|h| h.video_id.clone());
+    let history: Vec<Item> = ranked
         .iter()
         .map(|h| Item {
             kind: Kind::Song {
@@ -148,25 +154,53 @@ fn home_sections(ctx: &Ctx, home_id: &str) -> anyhow::Result<Vec<Section>> {
     };
     let (quick, tv, explore, playlists, public) = std::thread::scope(|sc| {
         let t = token.as_deref();
-        let seed = history.first().and_then(|i| i.video_id().map(str::to_string));
+        // Quick picks: blend radios of several songs you play most (and a
+        // couple of liked ones), then rank tracks that several of those
+        // radios agree on, and artists you already listen to, first.
+        let seeds: Vec<String> = history
+            .iter()
+            .take(3)
+            .filter_map(|i| i.video_id().map(str::to_string))
+            .chain(last_played)
+            .collect();
+        let my_artists: std::collections::HashSet<String> = history
+            .iter()
+            .take(30)
+            .filter_map(|i| i.subtitle.split(" • ").next().map(|a| a.to_lowercase()))
+            .collect();
         let quick = sc.spawn(move || -> anyhow::Result<Vec<Item>> {
-            let seed = match seed {
-                Some(s) => s,
-                None => match t {
-                    Some(t) => {
-                        let (liked, _) = api.tv_page(t, Some("VLLM"), None)?;
-                        match liked.iter().find_map(|i| i.video_id().map(str::to_string)) {
-                            Some(s) => s,
-                            None => return Ok(vec![]),
-                        }
+            let mut seeds = seeds;
+            if let Some(t) = t {
+                if let Ok((liked, _)) = api.tv_page(t, Some("VLLM"), None) {
+                    seeds.extend(liked.iter().take(2).filter_map(|i| i.video_id().map(str::to_string)));
+                }
+            }
+            let mut uniq = std::collections::HashSet::new();
+            seeds.retain(|s| uniq.insert(s.clone()));
+            seeds.truncate(5);
+            if seeds.is_empty() {
+                return Ok(vec![]);
+            }
+            let radios: Vec<Vec<Item>> = std::thread::scope(|sc2| {
+                let hs: Vec<_> = seeds.iter().map(|sd| sc2.spawn(move || api.radio(sd, None))).collect();
+                hs.into_iter().filter_map(|h| h.join().ok()?.ok()).collect()
+            });
+            let mut score: std::collections::HashMap<String, (f64, usize, Item)> = Default::default();
+            for (ri, radio) in radios.iter().enumerate() {
+                for (pos, it) in radio.iter().enumerate().skip(1) {
+                    let Some(id) = it.video_id() else { continue };
+                    let artist = it.subtitle.split(" • ").next().unwrap_or_default().to_lowercase();
+                    let mut sc = 1.0 / (1.0 + pos as f64 / 10.0);
+                    if my_artists.contains(&artist) {
+                        sc += 0.5;
                     }
-                    None => return Ok(vec![]),
-                },
-            };
-            let mut items = api.radio(&seed, None)?;
-            items.retain(|i| i.video_id() != Some(seed.as_str()));
-            items.truncate(20);
-            Ok(items)
+                    let e = score.entry(id.to_string()).or_insert((0.0, ri, it.clone()));
+                    e.0 += sc;
+                }
+            }
+            let mut ranked: Vec<(f64, usize, Item)> = score.into_values().collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            Ok(ranked.into_iter().map(|r| r.2).take(20).collect())
         });
         let tv = sc.spawn(move || match t {
             Some(t) => api.tv_music_shelves(t),
@@ -788,6 +822,12 @@ impl App {
     }
 
     fn play_index(self: &Rc<Self>, idx: usize) {
+        self.play_index_with(idx, false);
+    }
+
+    /// `gapless`: auto-advance at the end of a track, so the new one is
+    /// appended after the audio still buffered instead of cutting it.
+    fn play_index_with(self: &Rc<Self>, idx: usize, gapless: bool) {
         let item = {
             let mut st = self.state.borrow_mut();
             if idx >= st.queue.len() {
@@ -815,19 +855,21 @@ impl App {
         ui.set_now(now);
         *self.now_meta.borrow_mut() = (item.title.clone(), item.subtitle.clone(), item.thumb.clone());
         {
+            let now = auth::now();
             let mut c = self.ctx.config.lock().unwrap();
-            c.history.retain(|h| h.video_id != video_id);
-            c.history.insert(
-                0,
-                config::HistoryEntry {
-                    video_id: video_id.clone(),
-                    title: item.title.clone(),
-                    subtitle: item.subtitle.clone(),
-                    thumb: item.thumb.clone(),
-                    duration: item.duration.clone(),
-                },
-            );
-            c.history.truncate(60);
+            let mut entry = match c.history.iter().position(|h| h.video_id == video_id) {
+                Some(i) => c.history.remove(i),
+                None => config::HistoryEntry::default(),
+            };
+            entry.video_id = video_id.clone();
+            entry.title = item.title.clone();
+            entry.subtitle = item.subtitle.clone();
+            entry.thumb = item.thumb.clone();
+            entry.duration = item.duration.clone();
+            entry.plays.retain(|t| now.saturating_sub(*t) < 60 * 86_400);
+            entry.plays.push(now);
+            c.history.insert(0, entry);
+            c.history.truncate(300);
             c.save();
         }
         self.media_update(Some(0.0));
@@ -848,7 +890,9 @@ impl App {
                 });
             });
         }
-        self.player.send(Command::Stop);
+        if !gapless {
+            self.player.send(Command::Stop);
+        }
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let res = ctx.resolver.resolve(&video_id);
@@ -859,7 +903,7 @@ impl App {
                 match res {
                     Ok(url) => {
                         let paused = !app.state.borrow().playing_requested;
-                        app.player.send(Command::Load { url, start_paused: paused });
+                        app.player.send(Command::Load { url, start_paused: paused, append: gapless });
                     }
                     Err(e) => {
                         app.ui().set_buffering(false);
@@ -966,7 +1010,7 @@ impl App {
                     n
                 };
                 app.render_queue();
-                app.play_index(next);
+                app.play_index_with(next, true);
             });
         });
     }
@@ -983,7 +1027,7 @@ impl App {
 
     fn next(self: &Rc<Self>, user: bool) {
         match self.next_index(user) {
-            Some(i) => self.play_index(i),
+            Some(i) => self.play_index_with(i, !user),
             None if self.state.borrow().repeat == Repeat::Off && !self.state.borrow().queue.is_empty() => {
                 self.autoplay()
             }
@@ -1433,7 +1477,10 @@ fn main() -> anyhow::Result<()> {
     ui.set_inline_titlebar(cfg!(target_os = "macos"));
     let ctx = Arc::new(Ctx {
         api: Client::new(agent.clone()),
-        resolver: Resolver::new(cfg.ytdlp_path.clone()),
+        resolver: Resolver::new(agent.clone(), cfg.ytdlp_path.clone(), |msg| {
+            let msg = msg.to_string();
+            with_app(move |app| app.set_status(&msg));
+        }),
         thumbs: thumbs::Loader::new(agent.clone(), config::cache_dir().join("thumbs")),
         agent: agent.clone(),
         config: Mutex::new(cfg.clone()),

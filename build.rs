@@ -22,6 +22,17 @@ fn main() {
     println!("cargo:rustc-env=YTM_EMBEDDED_CLIENT_ID={id}");
     println!("cargo:rustc-env=YTM_EMBEDDED_CLIENT_SECRET={secret}");
 
+    // Windows: embed the app icon and version info into the .exe.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/icon/icon.ico");
+        res.set("ProductName", "YTMusic Standalone");
+        res.set("FileDescription", "YTMusic Standalone");
+        if let Err(e) = res.compile() {
+            println!("cargo:warning=could not embed Windows icon: {e}");
+        }
+    }
+
     let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
     slint_build::compile_with_config("ui/app.slint", config).expect("Slint build failed");
 }

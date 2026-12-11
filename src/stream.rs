@@ -11,6 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const CHUNK: u64 = 512 * 1024;
+/// Small first request so playback can start as soon as possible.
+const FIRST_CHUNK: u64 = 96 * 1024;
 
 struct Shared {
     data: Vec<u8>,
@@ -90,9 +92,10 @@ fn download(
         {
             break;
         }
+        let chunk = if offset == 0 { FIRST_CHUNK } else { CHUNK };
         let end = match total {
-            Some(t) => (offset + CHUNK).min(t) - 1,
-            None => offset + CHUNK - 1,
+            Some(t) => (offset + chunk).min(t) - 1,
+            None => offset + chunk - 1,
         };
         let result = agent
             .get(&url)

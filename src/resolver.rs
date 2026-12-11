@@ -3,7 +3,6 @@
 
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,18 +15,35 @@ enum Entry {
     Failed(String),
 }
 
+type Status = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Resolver {
-    ytdlp: String,
+    ytdlp: Arc<crate::ytdlp::YtDlp>,
+    status: Status,
     cache: Arc<(Mutex<HashMap<String, Entry>>, Condvar)>,
 }
 
 impl Resolver {
-    pub fn new(ytdlp: Option<String>) -> Self {
-        Self {
-            ytdlp: ytdlp.unwrap_or_else(find_ytdlp),
+    pub fn new(
+        agent: ureq::Agent,
+        ytdlp: Option<String>,
+        status: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        let this = Self {
+            ytdlp: Arc::new(crate::ytdlp::YtDlp::new(agent, ytdlp)),
+            status: Arc::new(status),
             cache: Arc::new((Mutex::new(HashMap::new()), Condvar::new())),
-        }
+        };
+        // Get yt-dlp ready (download or weekly update) before the first song.
+        let t = this.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = t.ytdlp.path(&*t.status) {
+                (t.status)(&format!("{e:#}"));
+            }
+            t.ytdlp.maybe_update();
+        });
+        this
     }
 
 
@@ -87,18 +103,19 @@ impl Resolver {
 
     fn run(&self, video_id: &str) -> Result<String> {
         // 140 = AAC 128k in MP4, which symphonia decodes natively.
-        let out = Command::new(&self.ytdlp)
+        let exe = self.ytdlp.path(&*self.status)?;
+        let out = crate::ytdlp::command(&exe)
             .args([
                 "--no-warnings",
                 "--no-playlist",
                 "--no-update",
                 "-f",
-                "140/139",
+                "140/139/bestaudio[acodec^=mp4a]",
                 "-g",
                 &format!("https://music.youtube.com/watch?v={video_id}"),
             ])
             .output()
-            .with_context(|| format!("running {} (is yt-dlp installed?)", self.ytdlp))?;
+            .with_context(|| format!("running {}", exe.display()))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let line = err
@@ -119,29 +136,4 @@ impl Resolver {
         }
         Ok(url)
     }
-}
-
-/// Looks for yt-dlp on PATH and in common install locations (GUI apps on
-/// macOS don't inherit the shell PATH).
-fn find_ytdlp() -> String {
-    let exe = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    if let Some(home) = dirs::home_dir() {
-        dirs.push(home.join(".local/bin"));
-    }
-    for d in [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/opt/homebrew/anaconda3/bin",
-        "/usr/bin",
-    ] {
-        dirs.push(d.into());
-    }
-    dirs.into_iter()
-        .map(|d| d.join(exe))
-        .find(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| exe.to_string())
 }
