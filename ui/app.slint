@@ -3,6 +3,9 @@ import { Button, LineEdit, Slider, ScrollView, Switch, Palette, ListView, AboutS
 export struct ItemData {
     title: string,
     subtitle: string,
+    // subtitle split for the clickable artist link: "artist" + "rest" (e.g. " • Album")
+    artist: string,
+    rest: string,
     duration: string,
     thumb: image,
     // 0 = song, 1 = browse (playlist/album/artist), 2 = mix
@@ -128,14 +131,26 @@ component SongRow inherits Rectangle {
                 font-size: 14px;
                 overflow: elide;
             }
-            Text {
-                text: item.subtitle;
-                color: artist-ta.has-hover ? Theme.text : Theme.dim;
-                font-size: 12px;
-                overflow: elide;
-                artist-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.artist-clicked(); }
+            // Only the artist name is a link; the rest of the row plays the song.
+            HorizontalLayout {
+                alignment: start;
+                artist-text := Text {
+                    text: item.artist;
+                    color: artist-ta.has-hover ? Theme.text : Theme.dim;
+                    font-size: 12px;
+                    overflow: elide;
+                    horizontal-stretch: 0;
+                    artist-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.artist-clicked(); }
+                    }
+                }
+                Text {
+                    text: item.rest;
+                    color: Theme.dim;
+                    font-size: 12px;
+                    overflow: elide;
+                    horizontal-stretch: 1;
                 }
             }
         }
@@ -615,14 +630,25 @@ export component AppWindow inherits Window {
                             alignment: center;
                             horizontal-stretch: 1;
                             Text { text: has-track ? now.title : "Nothing playing"; color: Theme.text; overflow: elide; }
-                            Text {
-                                text: now.subtitle;
-                                color: now-artist-ta.has-hover ? Theme.text : Theme.dim;
-                                font-size: 12px;
-                                overflow: elide;
-                                now-artist-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.open-now-artist(); }
+                            HorizontalLayout {
+                                alignment: start;
+                                Text {
+                                    text: now.artist;
+                                    color: now-artist-ta.has-hover ? Theme.text : Theme.dim;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    horizontal-stretch: 0;
+                                    now-artist-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-now-artist(); }
+                                    }
+                                }
+                                Text {
+                                    text: now.rest;
+                                    color: Theme.dim;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
                                 }
                             }
                         }

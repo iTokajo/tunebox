@@ -244,7 +244,13 @@ fn fmt_time(secs: f64) -> String {
 }
 
 fn item_data(it: &Item) -> ItemData {
+    let (artist, rest) = match it.subtitle.split_once(" • ") {
+        Some((a, r)) => (a.to_string(), format!(" • {r}")),
+        None => (it.subtitle.clone(), String::new()),
+    };
     ItemData {
+        artist: artist.into(),
+        rest: rest.into(),
         title: it.title.as_str().into(),
         subtitle: it.subtitle.as_str().into(),
         duration: it.duration.as_str().into(),
