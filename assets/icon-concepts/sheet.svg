@@ -1,0 +1,185 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1800" viewBox="0 0 1800 1800"><rect width="1800" height="1800" fill="#0f0f0f"/><g transform="translate(0,450)"><svg x="60" y="40" width="520" height="520" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg0" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2a2e"/><stop offset="1" stop-color="#121214"/></linearGradient>
+    <linearGradient id="acc0" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff6a4d"/><stop offset="1" stop-color="#ff2d55"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg0)"/>
+  <!-- open box -->
+  <path d="M292 452 L512 352 L732 452 L732 692 L512 792 L292 692 Z" fill="none" stroke="url(#acc0)" stroke-width="44" stroke-linejoin="round"/>
+  <path d="M292 452 L512 552 L732 452 M512 552 L512 792" fill="none" stroke="url(#acc0)" stroke-width="44" stroke-linejoin="round" stroke-linecap="round" opacity="0.55"/>
+  <!-- note rising out of the box -->
+  <path d="M560 210 L560 430" stroke="#f4f4f5" stroke-width="34" stroke-linecap="round"/>
+  <path d="M560 210 C620 220 660 250 676 300" fill="none" stroke="#f4f4f5" stroke-width="34" stroke-linecap="round"/>
+  <ellipse cx="516" cy="440" rx="58" ry="46" transform="rotate(-20 516 440)" fill="#f4f4f5"/>
+</svg><text x="320" y="610" fill="#f1f1f1" font-family="-apple-system,Helvetica" font-size="34" font-weight="700" text-anchor="middle">A · Tunebox</text><svg x="150" y="660" width="160" height="160" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg0" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2a2e"/><stop offset="1" stop-color="#121214"/></linearGradient>
+    <linearGradient id="acc0" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff6a4d"/><stop offset="1" stop-color="#ff2d55"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg0)"/>
+  <!-- open box -->
+  <path d="M292 452 L512 352 L732 452 L732 692 L512 792 L292 692 Z" fill="none" stroke="url(#acc0)" stroke-width="44" stroke-linejoin="round"/>
+  <path d="M292 452 L512 552 L732 452 M512 552 L512 792" fill="none" stroke="url(#acc0)" stroke-width="44" stroke-linejoin="round" stroke-linecap="round" opacity="0.55"/>
+  <!-- note rising out of the box -->
+  <path d="M560 210 L560 430" stroke="#f4f4f5" stroke-width="34" stroke-linecap="round"/>
+  <path d="M560 210 C620 220 660 250 676 300" fill="none" stroke="#f4f4f5" stroke-width="34" stroke-linecap="round"/>
+  <ellipse cx="516" cy="440" rx="58" ry="46" transform="rotate(-20 516 440)" fill="#f4f4f5"/>
+</svg><svg x="330" y="700" width="80" height="80" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg0" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2a2e"/><stop offset="1" stop-color="#121214"/></linearGradient>
+    <linearGradient id="acc0" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff6a4d"/><stop offset="1" stop-color="#ff2d55"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg0)"/>
+  <!-- open box -->
+  <path d="M292 452 L512 352 L732 452 L732 692 L512 792 L292 692 Z" fill="none" stroke="url(#acc0)" stroke-width="44" stroke-linejoin="round"/>
+  <path d="M292 452 L512 552 L732 452 M512 552 L512 792" fill="none" stroke="url(#acc0)" stroke-width="44" stroke-linejoin="round" stroke-linecap="round" opacity="0.55"/>
+  <!-- note rising out of the box -->
+  <path d="M560 210 L560 430" stroke="#f4f4f5" stroke-width="34" stroke-linecap="round"/>
+  <path d="M560 210 C620 220 660 250 676 300" fill="none" stroke="#f4f4f5" stroke-width="34" stroke-linecap="round"/>
+  <ellipse cx="516" cy="440" rx="58" ry="46" transform="rotate(-20 516 440)" fill="#f4f4f5"/>
+</svg><svg x="430" y="720" width="40" height="40" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg0" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2a2e"/><stop offset="1" stop-color="#121214"/></linearGradient>
+    <linearGradient id="acc0" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff6a4d"/><stop offset="1" stop-color="#ff2d55"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg0)"/>
+  <!-- open box -->
+  <path d="M292 452 L512 352 L732 452 L732 692 L512 792 L292 692 Z" fill="none" stroke="url(#acc0)" stroke-width="44" stroke-linejoin="round"/>
+  <path d="M292 452 L512 552 L732 452 M512 552 L512 792" fill="none" stroke="url(#acc0)" stroke-width="44" stroke-linejoin="round" stroke-linecap="round" opacity="0.55"/>
+  <!-- note rising out of the box -->
+  <path d="M560 210 L560 430" stroke="#f4f4f5" stroke-width="34" stroke-linecap="round"/>
+  <path d="M560 210 C620 220 660 250 676 300" fill="none" stroke="#f4f4f5" stroke-width="34" stroke-linecap="round"/>
+  <ellipse cx="516" cy="440" rx="58" ry="46" transform="rotate(-20 516 440)" fill="#f4f4f5"/>
+</svg><svg x="640" y="40" width="520" height="520" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bg1" cx="0.5" cy="0.4" r="0.7"><stop offset="0" stop-color="#26262b"/><stop offset="1" stop-color="#0d0d0f"/></radialGradient>
+    <linearGradient id="acc1" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ff2d55"/><stop offset="1" stop-color="#ff9f43"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg1)"/>
+  <circle cx="512" cy="512" r="300" fill="none" stroke="#3a3a40" stroke-width="10"/>
+  <circle cx="512" cy="512" r="250" fill="none" stroke="#303036" stroke-width="8"/>
+  <circle cx="512" cy="512" r="200" fill="none" stroke="#2a2a30" stroke-width="8"/>
+  <g fill="url(#acc1)">
+    <rect x="352" y="492" width="56" height="140" rx="28"/>
+    <rect x="432" y="392" width="56" height="240" rx="28"/>
+    <rect x="512" y="332" width="56" height="300" rx="28" transform="translate(-0 0)"/>
+    <rect x="592" y="442" width="56" height="190" rx="28"/>
+    <rect x="672" y="522" width="56" height="110" rx="28" transform="translate(-0 0)"/>
+  </g>
+  <rect x="332" y="668" width="416" height="14" rx="7" fill="#f4f4f5" opacity="0.85"/>
+</svg><text x="900" y="610" fill="#f1f1f1" font-family="-apple-system,Helvetica" font-size="34" font-weight="700" text-anchor="middle">B · Equalizer</text><svg x="730" y="660" width="160" height="160" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bg1" cx="0.5" cy="0.4" r="0.7"><stop offset="0" stop-color="#26262b"/><stop offset="1" stop-color="#0d0d0f"/></radialGradient>
+    <linearGradient id="acc1" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ff2d55"/><stop offset="1" stop-color="#ff9f43"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg1)"/>
+  <circle cx="512" cy="512" r="300" fill="none" stroke="#3a3a40" stroke-width="10"/>
+  <circle cx="512" cy="512" r="250" fill="none" stroke="#303036" stroke-width="8"/>
+  <circle cx="512" cy="512" r="200" fill="none" stroke="#2a2a30" stroke-width="8"/>
+  <g fill="url(#acc1)">
+    <rect x="352" y="492" width="56" height="140" rx="28"/>
+    <rect x="432" y="392" width="56" height="240" rx="28"/>
+    <rect x="512" y="332" width="56" height="300" rx="28" transform="translate(-0 0)"/>
+    <rect x="592" y="442" width="56" height="190" rx="28"/>
+    <rect x="672" y="522" width="56" height="110" rx="28" transform="translate(-0 0)"/>
+  </g>
+  <rect x="332" y="668" width="416" height="14" rx="7" fill="#f4f4f5" opacity="0.85"/>
+</svg><svg x="910" y="700" width="80" height="80" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bg1" cx="0.5" cy="0.4" r="0.7"><stop offset="0" stop-color="#26262b"/><stop offset="1" stop-color="#0d0d0f"/></radialGradient>
+    <linearGradient id="acc1" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ff2d55"/><stop offset="1" stop-color="#ff9f43"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg1)"/>
+  <circle cx="512" cy="512" r="300" fill="none" stroke="#3a3a40" stroke-width="10"/>
+  <circle cx="512" cy="512" r="250" fill="none" stroke="#303036" stroke-width="8"/>
+  <circle cx="512" cy="512" r="200" fill="none" stroke="#2a2a30" stroke-width="8"/>
+  <g fill="url(#acc1)">
+    <rect x="352" y="492" width="56" height="140" rx="28"/>
+    <rect x="432" y="392" width="56" height="240" rx="28"/>
+    <rect x="512" y="332" width="56" height="300" rx="28" transform="translate(-0 0)"/>
+    <rect x="592" y="442" width="56" height="190" rx="28"/>
+    <rect x="672" y="522" width="56" height="110" rx="28" transform="translate(-0 0)"/>
+  </g>
+  <rect x="332" y="668" width="416" height="14" rx="7" fill="#f4f4f5" opacity="0.85"/>
+</svg><svg x="1010" y="720" width="40" height="40" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bg1" cx="0.5" cy="0.4" r="0.7"><stop offset="0" stop-color="#26262b"/><stop offset="1" stop-color="#0d0d0f"/></radialGradient>
+    <linearGradient id="acc1" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ff2d55"/><stop offset="1" stop-color="#ff9f43"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg1)"/>
+  <circle cx="512" cy="512" r="300" fill="none" stroke="#3a3a40" stroke-width="10"/>
+  <circle cx="512" cy="512" r="250" fill="none" stroke="#303036" stroke-width="8"/>
+  <circle cx="512" cy="512" r="200" fill="none" stroke="#2a2a30" stroke-width="8"/>
+  <g fill="url(#acc1)">
+    <rect x="352" y="492" width="56" height="140" rx="28"/>
+    <rect x="432" y="392" width="56" height="240" rx="28"/>
+    <rect x="512" y="332" width="56" height="300" rx="28" transform="translate(-0 0)"/>
+    <rect x="592" y="442" width="56" height="190" rx="28"/>
+    <rect x="672" y="522" width="56" height="110" rx="28" transform="translate(-0 0)"/>
+  </g>
+  <rect x="332" y="668" width="416" height="14" rx="7" fill="#f4f4f5" opacity="0.85"/>
+</svg><svg x="1220" y="40" width="520" height="520" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a45"/><stop offset="1" stop-color="#c8155f"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg2)"/>
+  <!-- headband -->
+  <path d="M282 600 L282 520 A230 230 0 0 1 742 520 L742 600" fill="none" stroke="#ffffff" stroke-width="54" stroke-linecap="round"/>
+  <!-- ear cups -->
+  <rect x="240" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <rect x="664" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <!-- small EQ between the cups -->
+  <g fill="#ffffff" opacity="0.9">
+    <rect x="430" y="610" width="30" height="110" rx="15"/>
+    <rect x="497" y="560" width="30" height="160" rx="15"/>
+    <rect x="564" y="635" width="30" height="85" rx="15"/>
+  </g>
+</svg><text x="1480" y="610" fill="#f1f1f1" font-family="-apple-system,Helvetica" font-size="34" font-weight="700" text-anchor="middle">C · Headphones</text><svg x="1310" y="660" width="160" height="160" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a45"/><stop offset="1" stop-color="#c8155f"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg2)"/>
+  <!-- headband -->
+  <path d="M282 600 L282 520 A230 230 0 0 1 742 520 L742 600" fill="none" stroke="#ffffff" stroke-width="54" stroke-linecap="round"/>
+  <!-- ear cups -->
+  <rect x="240" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <rect x="664" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <!-- small EQ between the cups -->
+  <g fill="#ffffff" opacity="0.9">
+    <rect x="430" y="610" width="30" height="110" rx="15"/>
+    <rect x="497" y="560" width="30" height="160" rx="15"/>
+    <rect x="564" y="635" width="30" height="85" rx="15"/>
+  </g>
+</svg><svg x="1490" y="700" width="80" height="80" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a45"/><stop offset="1" stop-color="#c8155f"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg2)"/>
+  <!-- headband -->
+  <path d="M282 600 L282 520 A230 230 0 0 1 742 520 L742 600" fill="none" stroke="#ffffff" stroke-width="54" stroke-linecap="round"/>
+  <!-- ear cups -->
+  <rect x="240" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <rect x="664" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <!-- small EQ between the cups -->
+  <g fill="#ffffff" opacity="0.9">
+    <rect x="430" y="610" width="30" height="110" rx="15"/>
+    <rect x="497" y="560" width="30" height="160" rx="15"/>
+    <rect x="564" y="635" width="30" height="85" rx="15"/>
+  </g>
+</svg><svg x="1590" y="720" width="40" height="40" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a45"/><stop offset="1" stop-color="#c8155f"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg2)"/>
+  <!-- headband -->
+  <path d="M282 600 L282 520 A230 230 0 0 1 742 520 L742 600" fill="none" stroke="#ffffff" stroke-width="54" stroke-linecap="round"/>
+  <!-- ear cups -->
+  <rect x="240" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <rect x="664" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <!-- small EQ between the cups -->
+  <g fill="#ffffff" opacity="0.9">
+    <rect x="430" y="610" width="30" height="110" rx="15"/>
+    <rect x="497" y="560" width="30" height="160" rx="15"/>
+    <rect x="564" y="635" width="30" height="85" rx="15"/>
+  </g>
+</svg></g></svg>

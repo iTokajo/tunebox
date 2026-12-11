@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a45"/><stop offset="1" stop-color="#c8155f"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <!-- headband -->
+  <path d="M282 600 L282 520 A230 230 0 0 1 742 520 L742 600" fill="none" stroke="#ffffff" stroke-width="54" stroke-linecap="round"/>
+  <!-- ear cups -->
+  <rect x="240" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <rect x="664" y="560" width="120" height="210" rx="56" fill="#ffffff"/>
+  <!-- small EQ between the cups -->
+  <g fill="#ffffff" opacity="0.9">
+    <rect x="430" y="610" width="30" height="110" rx="15"/>
+    <rect x="497" y="560" width="30" height="160" rx="15"/>
+    <rect x="564" y="635" width="30" height="85" rx="15"/>
+  </g>
+</svg>
