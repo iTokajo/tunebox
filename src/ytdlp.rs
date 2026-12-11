@@ -240,3 +240,78 @@ fn update_due() -> bool {
         .map(|t| SystemTime::now().duration_since(t).unwrap_or_default() > UPDATE_EVERY)
         .unwrap_or(true)
 }
+
+// ---------------------------------------------------------------- Deno
+//
+// yt-dlp needs a JavaScript runtime to unscramble the Premium-quality
+// (256 kbps) stream links. We fetch the official Deno build once.
+
+fn deno_asset() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("deno-aarch64-apple-darwin.zip")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("deno-x86_64-apple-darwin.zip")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("deno-x86_64-pc-windows-msvc.zip")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("deno-x86_64-unknown-linux-gnu.zip")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("deno-aarch64-unknown-linux-gnu.zip")
+    } else {
+        None
+    }
+}
+
+pub fn deno_path() -> PathBuf {
+    managed_dir()
+        .join("deno")
+        .join(if cfg!(windows) { "deno.exe" } else { "deno" })
+}
+
+impl YtDlp {
+    /// Returns Deno's path, downloading it the first time. `None` when it
+    /// isn't available (the app then plays 128 kbps).
+    pub fn deno(&self) -> Option<PathBuf> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _g = LOCK.lock().unwrap();
+        let path = deno_path();
+        if path.is_file() {
+            return Some(path);
+        }
+        match self.download_deno() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("deno download failed: {e:#}");
+                None
+            }
+        }
+    }
+
+    fn download_deno(&self) -> Result<PathBuf> {
+        let asset = deno_asset().context("no Deno build for this platform")?;
+        let base = "https://github.com/denoland/deno/releases/latest/download/";
+        let sum = String::from_utf8_lossy(&self.get_bytes(&format!("{base}{asset}.sha256sum"), 4096)?)
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        let bytes = self.get_bytes(&format!("{base}{asset}"), 300 << 20)?;
+        if crate::sha256::hex(&bytes) != sum {
+            bail!("checksum mismatch for {asset}");
+        }
+        let dir = managed_dir().join("deno");
+        let tmp = managed_dir().join("deno.new");
+        let _ = std::fs::remove_dir_all(&tmp);
+        crate::unzip::extract(&bytes, &tmp)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::rename(&tmp, &dir)?;
+        let path = deno_path();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(path)
+    }
+}
+

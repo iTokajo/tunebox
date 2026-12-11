@@ -907,9 +907,14 @@ impl App {
                     return;
                 }
                 match res {
-                    Ok(url) => {
+                    Ok(stream) => {
                         let paused = !app.state.borrow().playing_requested;
-                        app.player.send(Command::Load { url, start_paused: paused, append: gapless });
+                        app.ui().set_quality(stream.quality.as_str().into());
+                        app.player.send(Command::Load {
+                            url: stream.url,
+                            start_paused: paused,
+                            append: gapless,
+                        });
                     }
                     Err(e) => {
                         app.ui().set_buffering(false);
@@ -1545,14 +1550,23 @@ fn main() -> anyhow::Result<()> {
             })
             .select()?;
     }
+    let ctx_cell: Arc<std::sync::OnceLock<std::sync::Weak<Ctx>>> = Default::default();
     let ui = AppWindow::new()?;
     ui.set_inline_titlebar(cfg!(target_os = "macos"));
     let ctx = Arc::new(Ctx {
         api: Client::new(agent.clone()),
-        resolver: Resolver::new(agent.clone(), cfg.ytdlp_path.clone(), |msg| {
-            let msg = msg.to_string();
-            with_app(move |app| app.set_status(&msg));
-        }),
+        resolver: Resolver::new(
+            agent.clone(),
+            cfg.ytdlp_path.clone(),
+            |msg| {
+                let msg = msg.to_string();
+                with_app(move |app| app.set_status(&msg));
+            },
+            {
+                let cell = ctx_cell.clone();
+                move || cell.get()?.upgrade()?.token().ok().flatten()
+            },
+        ),
         thumbs: thumbs::Loader::new(agent.clone(), config::cache_dir().join("thumbs")),
         agent: agent.clone(),
         config: Mutex::new(cfg.clone()),
@@ -1561,6 +1575,7 @@ fn main() -> anyhow::Result<()> {
         signin_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
     });
 
+    let _ = ctx_cell.set(Arc::downgrade(&ctx));
     let player = Player::new(agent, |ev| with_app(move |app| app.on_player_event(ev)))?;
     player.set_volume(cfg.volume);
     player.eq.set_enabled(cfg.eq_enabled);

@@ -5,7 +5,9 @@ First launch
   pick your account. Google shows an "unverified app" screen: click
   Advanced -> Go to Tunebox. This is expected for this private beta.
 - The first song after the very first launch takes a bit longer: the app
-  downloads its streaming helper (yt-dlp, ~35 MB) once.
+  downloads its streaming helpers once (yt-dlp and Deno, about 95 MB).
+- Signed in with YouTube Premium, songs play in AAC 256 kbps; otherwise
+  128 kbps. The current quality is shown under the play time.
 
 macOS
 - Unzip, move "YTMusic Standalone.app" to Applications.

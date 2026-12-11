@@ -325,6 +325,7 @@ export component AppWindow inherits Window {
     in property <float> duration;   // seconds
     in property <string> position-text;
     in property <string> duration-text;
+    in property <string> quality;
     in-out property <float> volume: 0.8;
     in property <bool> shuffle;
     in property <int> repeat-mode; // 0 off, 1 all, 2 one
@@ -629,9 +630,17 @@ export component AppWindow inherits Window {
                         }
                         IconButton { icon: Icons.next; size: 40px; tooltip: "Next"; y: (parent.height - self.height) / 2; clicked => { root.next(); } }
                         IconButton { icon: Icons.repeat; size: 36px; active: repeat-mode > 0; tooltip: repeat-mode == 2 ? "Repeat one" : "Repeat"; y: (parent.height - self.height) / 2; clicked => { root.cycle-repeat(); } }
-                        Text {
-                            text: buffering ? "Buffering…" : has-track ? position-text + " / " + duration-text : "";
-                            color: Theme.dim; font-size: 12px; vertical-alignment: center; min-width: 96px;
+                        VerticalLayout {
+                            alignment: center;
+                            min-width: 96px;
+                            Text {
+                                text: buffering ? "Buffering…" : has-track ? position-text + " / " + duration-text : "";
+                                color: Theme.dim; font-size: 12px;
+                            }
+                            if has-track && quality != "": Text {
+                                text: quality;
+                                color: Theme.dim; font-size: 10px;
+                            }
                         }
                     }
                     // Right controls
