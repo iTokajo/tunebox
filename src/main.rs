@@ -844,12 +844,20 @@ impl App {
             let result = auth::wait_for_approval(&ctx.agent, &creds, &code, &move || {
                 c2.load(Ordering::Relaxed)
             })
-            .and_then(|mut acc| {
-                let info = ctx.api.account_info(&acc.access_token)?;
-                acc.name = info.name;
-                acc.byline = info.handle;
-                acc.photo_url = info.photo;
-                Ok(acc)
+            .map(|mut acc| {
+                // The profile lookup is cosmetic; keep the sign-in even if it fails.
+                match ctx.api.account_info(&acc.access_token) {
+                    Ok(info) => {
+                        acc.name = info.name;
+                        acc.byline = info.handle;
+                        acc.photo_url = info.photo;
+                    }
+                    Err(e) => {
+                        eprintln!("account info failed: {e:#}");
+                        acc.name = "Google account".into();
+                    }
+                }
+                acc
             });
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -858,7 +866,7 @@ impl App {
                 Ok(acc) => app.finish_signin(acc),
                 Err(e) => {
                     let ui = app.ui();
-                    ui.set_signin_step(1);
+                    ui.set_signin_step(4);
                     ui.set_signin_error(format!("{e:#}").into());
                 }
             });

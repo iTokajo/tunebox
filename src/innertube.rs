@@ -112,7 +112,9 @@ impl Client {
             .header("User-Agent", UA)
             .header("X-Origin", "https://music.youtube.com");
         if let Some(t) = token {
-            req = req.header("Authorization", &format!("Bearer {t}"));
+            req = req
+                .header("Authorization", &format!("Bearer {t}"))
+                .header("X-Goog-Request-Time", &crate::auth::now().to_string());
         }
         let mut resp = req
             .config()
@@ -131,6 +133,7 @@ impl Client {
                 .ok()
                 .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
                 .unwrap_or_else(|| text.chars().take(200).collect());
+            eprintln!("{endpoint} -> {status}: {}", text.chars().take(2000).collect::<String>());
             bail!("YouTube Music returned {status}: {msg}");
         }
         serde_json::from_str(&text).context("invalid JSON from YouTube Music")
