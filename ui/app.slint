@@ -21,6 +21,8 @@ export struct RowData {
     item: ItemData,
     section: int,
     index: int,
+    // the section has a "Show all" page
+    more: bool,
 }
 
 export struct AccountData {
@@ -195,12 +197,25 @@ component Chip inherits Rectangle {
     }
 }
 
+component ShowAll inherits Rectangle {
+    callback clicked;
+    width: label.preferred-width + 24px;
+    height: 30px;
+    border-radius: 15px;
+    border-width: 1px;
+    border-color: Theme.hover;
+    background: ta.has-hover ? Theme.hover : transparent;
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    label := Text { text: "Show all"; color: Theme.text; font-size: 12px; }
+}
+
 // One row of the virtualised main list.
 component ContentRow inherits Rectangle {
     in property <RowData> data;
     in property <length> list-width;
     callback activate(int, int);
     callback open-artist(int, int);
+    callback show-all(int);
     height: data.kind == 0 ? 52px : data.kind == 1 ? 228px : data.kind == 2 ? 60px : data.kind == 4 ? 52px + data.index * 60px : 48px;
     if data.kind == 0: Text {
         x: 4px;
@@ -209,6 +224,11 @@ component ContentRow inherits Rectangle {
         color: Theme.text;
         font-size: 20px;
         font-weight: 700;
+    }
+    if data.more && data.kind == 0: ShowAll {
+        x: parent.width - self.width - 8px;
+        y: parent.height - self.height - 6px;
+        clicked => { root.show-all(data.section); }
     }
     if data.kind == 1: Flickable {
         content-width: data.items.length * 168px;
@@ -246,6 +266,10 @@ component ContentRow inherits Rectangle {
                 font-weight: 700;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
+            }
+            if data.more: ShowAll {
+                y: (parent.height - self.height) / 2;
+                clicked => { root.show-all(data.section); }
             }
             if pages > 1: IconButton {
                 icon: Icons.back; size: 32px; tooltip: "Previous page";
@@ -344,6 +368,7 @@ export component AppWindow inherits Window {
     callback load-more();
     callback open-artist(int, int);
     callback open-now-artist();
+    callback show-all(int);
     callback open-sidebar-playlist(int);
 
     // ---- player ----
@@ -560,6 +585,7 @@ export component AppWindow inherits Window {
                             width: list.visible-width - 12px;
                             activate(a, b) => { root.activate(a, b); }
                             open-artist(a, b) => { root.open-artist(a, b); }
+                            show-all(si) => { root.show-all(si); }
                         }
                     }
                 }

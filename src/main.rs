@@ -155,7 +155,7 @@ fn home_sections(ctx: &Ctx, home_id: &str) -> anyhow::Result<Vec<Section>> {
             Ok(taste)
         });
         let tv = sc.spawn(move || match t {
-            Some(t) => api.tv_music_shelves(t),
+            Some(t) => api.tv_music_shelves(t, 18),
             None => Ok(vec![]),
         });
         let explore = sc.spawn(|| api.browse("FEmusic_explore"));
@@ -173,34 +173,51 @@ fn home_sections(ctx: &Ctx, home_id: &str) -> anyhow::Result<Vec<Section>> {
         )
     });
 
+    // Google's own shelves (when the TV Music tab offers them) win over our
+    // approximations; order follows YouTube Music.
+    let mut tv = match tv {
+        Ok(v) => v,
+        Err(e) => {
+            log("music shelves", e);
+            vec![]
+        }
+    };
+    let mut take_tv = |name: &str| -> Option<Section> {
+        let i = tv.iter().position(|s| s.title.to_lowercase().contains(name))?;
+        Some(tv.remove(i))
+    };
+    let google_listen_again = take_tv("listen again");
+    let forgotten = take_tv("forgotten");
     let mut out = Vec::new();
-    match quick {
-        Ok(taste) => {
-            if !taste.listen_again.is_empty() {
-                out.push(Section {
-                    title: "Listen again".into(),
-                    items: taste.listen_again.clone(),
-                    carousel: true,
-                });
-            }
-            if !taste.quick_picks.is_empty() {
-                out.push(Section {
-                    title: "Quick picks".into(),
-                    items: taste.quick_picks.clone(),
-                    carousel: true,
-                });
-            }
+    let taste = match quick {
+        Ok(t) => Some(t),
+        Err(e) => {
+            log("taste", e);
+            None
         }
-        Err(e) => log("taste", e),
+    };
+    match (google_listen_again, &taste) {
+        (Some(s), _) => out.push(s),
+        (None, Some(t)) if !t.listen_again.is_empty() => out.push(Section {
+            title: "Listen again".into(),
+            items: t.listen_again.clone(),
+            carousel: true,
+            more: None,
+        }),
+        _ => {}
     }
-    match tv {
-        Ok(mut shelves) => {
-            // Forgotten favorites first, like YouTube Music.
-            shelves.sort_by_key(|s| !s.title.to_lowercase().contains("forgotten"));
-            out.extend(shelves);
-        }
-        Err(e) => log("music shelves", e),
+    if let Some(t) = &taste
+        && !t.quick_picks.is_empty()
+    {
+        out.push(Section {
+            title: "Quick picks".into(),
+            items: t.quick_picks.clone(),
+            carousel: true,
+            more: None,
+        });
     }
+    out.extend(forgotten);
+    out.extend(tv);
     match explore {
         Ok(secs) => {
             if let Some(mut s) = secs
@@ -218,10 +235,15 @@ fn home_sections(ctx: &Ctx, home_id: &str) -> anyhow::Result<Vec<Section>> {
             title: "Your playlists".into(),
             items,
             carousel: true,
+            more: None,
         }),
         Ok(_) => {}
         Err(e) => log("playlists", e),
     }
+    eprintln!(
+        "home: {}",
+        out.iter().map(|s| format!("{} ({})", s.title, s.items.len())).collect::<Vec<_>>().join(", ")
+    );
     match public {
         Ok(secs) => out.extend(secs),
         Err(e) => {
@@ -358,6 +380,7 @@ impl App {
             model.push(RowData {
                 kind: 0,
                 title: section.title.as_str().into(),
+                more: section.more.is_some(),
                 section: si as i32,
                 ..Default::default()
             });
@@ -370,6 +393,7 @@ impl App {
                 model.push(RowData {
                     kind: 4,
                     index: rows as i32,
+                    more: section.more.is_some(),
                     title: section.title.as_str().into(),
                     items: ModelRc::new(VecModel::from(
                         section.items.iter().map(item_data).collect::<Vec<_>>(),
@@ -762,6 +786,31 @@ impl App {
         if let Some(item) = item {
             self.open_artist_of(item);
         }
+    }
+
+    fn show_all(self: &Rc<Self>, si: usize) {
+        let (title, more) = {
+            let st = self.state.borrow();
+            let Some(sec) = st.stack.last().and_then(|p| p.sections.get(si)) else { return };
+            let Some(more) = sec.more.clone() else { return };
+            let page_title = st.stack.last().map(|p| p.title.clone()).unwrap_or_default();
+            let title = if sec.title.is_empty() || page_title.is_empty() || page_title == "Home" || page_title == "Explore" {
+                sec.title.clone()
+            } else {
+                format!("{page_title} · {}", sec.title)
+            };
+            (title, more)
+        };
+        self.show_page(
+            Page {
+                page: 3,
+                title,
+                source: more,
+                sections: vec![],
+                continuation: None,
+            },
+            true,
+        );
     }
 
     fn open_now_artist(self: &Rc<Self>) {
@@ -1698,6 +1747,7 @@ fn main() -> anyhow::Result<()> {
     cb!(on_load_more, |a| a.load_more());
     cb!(on_open_artist, |a, s, i| a.open_artist(s as usize, i as usize));
     cb!(on_open_now_artist, |a| a.open_now_artist());
+    cb!(on_show_all, |a, si| a.show_all(si as usize));
     cb!(on_open_sidebar_playlist, |a, i| a.open_sidebar_playlist(i as usize));
     cb!(on_drag_window, |a| {
         use slint::winit_030::WinitWindowAccessor;

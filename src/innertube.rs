@@ -53,6 +53,8 @@ pub struct Section {
     pub items: Vec<Item>,
     /// Came from a horizontal shelf (shown as a paged grid when it holds songs).
     pub carousel: bool,
+    /// "Show all" target ("browseId" or "browseId?params").
+    pub more: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -230,30 +232,56 @@ impl Client {
         Ok((items, continuation_of(&v)))
     }
 
-    /// Personalised music shelves from the TV app's Music tab, e.g.
-    /// "Forgotten favorites" and "Artist mixes for you".
-    pub fn tv_music_shelves(&self, token: &str) -> Result<Vec<Section>> {
-        let v = self.post(Api::Tv, "browse", Some(token), json!({ "browseId": "FEtopics_music" }))?;
-        let mut out = Vec::new();
-        walk(&v, &mut |k, r| {
-            if k == "shelfRenderer" {
-                let mut title = String::new();
-                walk(&r["headerRenderer"], &mut |k2, t| {
-                    if k2 == "title" && title.is_empty() {
-                        title = text(t);
-                    }
-                    title.is_empty()
-                });
-                let mut items = Vec::new();
-                collect_tiles(r, &mut items);
-                if !items.is_empty() {
-                    out.push(Section { title, items, carousel: true });
-                }
-                return false;
+    /// Personalised music shelves from the TV app's Music tab ("Listen
+    /// again", "Forgotten favorites", "Recently played", mixes…). Each shelf
+    /// only carries 6 items, so we follow its own continuation to reach
+    /// `min_items`, and the page continuation once for more shelves.
+    pub fn tv_music_shelves(&self, token: &str, min_items: usize) -> Result<Vec<Section>> {
+        let first = self.post(Api::Tv, "browse", Some(token), json!({ "browseId": "FEtopics_music" }))?;
+        let (mut shelves, page_cont) = tv_shelves_of(&first);
+        if let Some(c) = page_cont
+            && let Ok(more) = self.post(Api::Tv, "browse", Some(token), json!({ "continuation": c }))
+        {
+            shelves.extend(tv_shelves_of(&more).0);
+        }
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = shelves
+                .iter_mut()
+                .map(|(sec, cont)| {
+                    sc.spawn(move || {
+                        let mut cont = cont.take();
+                        let mut seen: std::collections::HashSet<String> =
+                            sec.items.iter().filter_map(|i| i.video_id().map(str::to_string)).collect();
+                        for _ in 0..5 {
+                            if sec.items.len() >= min_items {
+                                break;
+                            }
+                            let Some(c) = cont.take() else { break };
+                            let Ok(v) = self.post(Api::Tv, "browse", Some(token), json!({ "continuation": c }))
+                            else {
+                                break;
+                            };
+                            let mut items = Vec::new();
+                            collect_tiles(&v, &mut items);
+                            if items.is_empty() {
+                                break;
+                            }
+                            for it in items {
+                                let fresh = it.video_id().is_none_or(|id| seen.insert(id.to_string()));
+                                if fresh {
+                                    sec.items.push(it);
+                                }
+                            }
+                            cont = continuation_of(&v);
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                let _ = h.join();
             }
-            true
         });
-        Ok(out)
+        Ok(shelves.into_iter().map(|(s, _)| s).filter(|s| !s.items.is_empty()).collect())
     }
 
     /// "LIKE", "DISLIKE" or "INDIFFERENT" for a song.
@@ -354,6 +382,50 @@ impl Client {
         });
         info.context("Google did not return the signed-in account")
     }
+}
+
+/// Shelves (with their own continuation) and the page continuation.
+fn tv_shelves_of(v: &Value) -> (Vec<(Section, Option<String>)>, Option<String>) {
+    let mut out = Vec::new();
+    walk(v, &mut |k, r| {
+        if k == "shelfRenderer" {
+            let mut title = String::new();
+            walk(&r["headerRenderer"], &mut |k2, t| {
+                if k2 == "title" && title.is_empty() {
+                    title = text(t);
+                }
+                title.is_empty()
+            });
+            let mut items = Vec::new();
+            collect_tiles(r, &mut items);
+            out.push((
+                Section {
+                    title,
+                    items,
+                    carousel: true,
+                    more: None,
+                },
+                continuation_of(r),
+            ));
+            return false;
+        }
+        true
+    });
+    // The page continuation is the one outside every shelf.
+    let shelf_conts: std::collections::HashSet<String> =
+        out.iter().filter_map(|(_, c)| c.clone()).collect();
+    let mut page = None;
+    walk(v, &mut |k, r| {
+        if page.is_none()
+            && k == "nextContinuationData"
+            && let Some(c) = r["continuation"].as_str()
+            && !shelf_conts.contains(c)
+        {
+            page = Some(c.to_string());
+        }
+        page.is_none()
+    });
+    (out, page)
 }
 
 fn continuation_of(v: &Value) -> Option<String> {
@@ -686,15 +758,28 @@ fn collect_items(v: &Value, out: &mut Vec<Item>) {
     });
 }
 
+/// "browseId?params" for a browse endpoint, keeping its params.
+fn more_link(ep: &Value) -> Option<String> {
+    let b = &ep["browseEndpoint"];
+    let id = b["browseId"].as_str()?;
+    Some(match b["params"].as_str() {
+        Some(p) => format!("{id}?{p}"),
+        None => id.to_string(),
+    })
+}
+
 fn collect_sections(v: &Value) -> Vec<Section> {
     let mut sections = Vec::new();
     walk(v, &mut |k, r| match k {
         "musicCarouselShelfRenderer" => {
-            let title = text(&r["header"]["musicCarouselShelfBasicHeaderRenderer"]["title"]);
+            let h = &r["header"]["musicCarouselShelfBasicHeaderRenderer"];
+            let title = text(&h["title"]);
+            let more = more_link(&h["moreContentButton"]["buttonRenderer"]["navigationEndpoint"])
+                .or_else(|| more_link(&h["title"]["runs"][0]["navigationEndpoint"]));
             let mut items = Vec::new();
             collect_items(&r["contents"], &mut items);
             if !items.is_empty() {
-                sections.push(Section { title, items, carousel: true });
+                sections.push(Section { title, items, carousel: true, more });
             }
             false
         }
@@ -708,8 +793,10 @@ fn collect_sections(v: &Value) -> Vec<Section> {
             let mut items = Vec::new();
             collect_items(&r["contents"], &mut items);
             collect_items(&r["items"], &mut items);
+            let more = more_link(&r["bottomEndpoint"])
+                .or_else(|| more_link(&r["title"]["runs"][0]["navigationEndpoint"]));
             if !items.is_empty() {
-                sections.push(Section { title, items, carousel: false });
+                sections.push(Section { title, items, carousel: false, more });
             }
             false
         }
