@@ -12,8 +12,8 @@ impl Media {
     /// `hwnd` is required on Windows (the app window's handle), ignored elsewhere.
     pub fn new(hwnd: Option<*mut std::ffi::c_void>, on_event: impl Fn(MediaControlEvent) + Send + 'static) -> Self {
         let config = PlatformConfig {
-            dbus_name: "ytmusic_standalone",
-            display_name: "YTMusic Standalone",
+            dbus_name: "tunebox",
+            display_name: "Tunebox",
             hwnd,
         };
         let controls = match MediaControls::new(config) {

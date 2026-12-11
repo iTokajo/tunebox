@@ -61,16 +61,31 @@ impl Default for Config {
     }
 }
 
+pub const APP_DIR_NAME: &str = "tunebox";
+/// Folder name used before the app was renamed.
+const OLD_DIR_NAME: &str = "ytmusic-standalone";
+
+/// Moves settings, cache and downloaded helpers from the old folder name.
+pub fn migrate_dirs() {
+    for base in [dirs::config_dir(), dirs::cache_dir(), dirs::data_dir()].into_iter().flatten() {
+        let old = base.join(OLD_DIR_NAME);
+        let new = base.join(APP_DIR_NAME);
+        if old.is_dir() && !new.exists() {
+            let _ = std::fs::rename(&old, &new);
+        }
+    }
+}
+
 pub fn app_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("ytmusic-standalone")
+        .join(crate::config::APP_DIR_NAME)
 }
 
 pub fn cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("ytmusic-standalone")
+        .join(crate::config::APP_DIR_NAME)
 }
 
 fn path() -> PathBuf {

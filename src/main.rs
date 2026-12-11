@@ -1610,6 +1610,7 @@ impl App {
 }
 
 fn main() -> anyhow::Result<()> {
+    config::migrate_dirs();
     let cfg = Config::load();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))

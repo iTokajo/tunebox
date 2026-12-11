@@ -41,7 +41,7 @@ fn dist_dir() -> PathBuf {
 pub fn managed_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("ytmusic-standalone")
+        .join(crate::config::APP_DIR_NAME)
         .join("bin")
 }
 

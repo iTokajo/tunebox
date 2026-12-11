@@ -5481,6 +5481,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
+name = "tunebox"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cpal",
+ "dirs",
+ "flate2",
+ "image",
+ "rubato",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "souvlaki",
+ "symphonia",
+ "ureq",
+ "winresource",
+]
+
+[[package]]
 name = "typed-index-collections"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6667,26 +6687,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
-]
-
-[[package]]
-name = "ytmusic"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cpal",
- "dirs",
- "flate2",
- "image",
- "rubato",
- "serde",
- "serde_json",
- "slint",
- "slint-build",
- "souvlaki",
- "symphonia",
- "ureq",
- "winresource",
 ]
 
 [[package]]
